@@ -43,10 +43,9 @@ def run(
     fix_high_heel_rig=True,
 ):
     t0 = time.perf_counter()
-    print(">>> [步骤 1] 规整 MMD 骨骼命名、保护弹簧骨与校验躯干/脚踝链路...")
+    print(">>> [步骤 1] 规整 MMD 骨骼命名、保护弹簧骨与校验躯干/脚踝/眼部链路...")
     armature_obj = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
     if armature_obj:
-        # 若跳过了步骤 0 直接调用步骤 1，先拍取 MMD 物理快照
         snapshot_mmd_physics_to_armature(armature_obj, overwrite=False)
 
         bound_meshes = get_bound_meshes(armature_obj)
@@ -103,6 +102,12 @@ def run(
         use_arm_r_d = "右腕D" in eb and weighted_bones.get(
             "右腕D", 0
         ) >= weighted_bones.get("右腕", 0)
+        use_eye_l_d = "左目D" in eb and weighted_bones.get(
+            "左目D", 0
+        ) >= weighted_bones.get("左目", 0)
+        use_eye_r_d = "右目D" in eb and weighted_bones.get(
+            "右目D", 0
+        ) >= weighted_bones.get("右目", 0)
 
         to_remove = {
             b.name
@@ -173,6 +178,17 @@ def run(
             spine_b.parent = hips_b
 
         rename_map = dict(BASE_BONE_RENAME_MAP)
+        if use_eye_l_d:
+            rename_map.pop("左目", None)
+            rename_map["左目D"] = "LeftEye"
+        else:
+            rename_map.pop("左目D", None)
+        if use_eye_r_d:
+            rename_map.pop("右目", None)
+            rename_map["右目D"] = "RightEye"
+        else:
+            rename_map.pop("右目D", None)
+
         if hips_b:
             rename_map[hips_b.name] = "Hips"
         rename_map.update(
@@ -339,26 +355,33 @@ def run(
 
         ensure_bust_tip_bones(armature_obj, final_rename_map)
 
-        collider_bones = set()
-        if SNAPSHOT_PROP in armature_obj:
-            try:
-                _snap = json.loads(armature_obj[SNAPSHOT_PROP])
-                for cols in _snap.get("collider_groups", {}).values():
-                    for c in cols:
-                        if c.get("bone"):
-                            collider_bones.add(
-                                final_rename_map.get(c["bone"], c["bone"])
-                            )
-            except Exception:
-                pass
-        if not collider_bones:
-            collider_bones = {
-                final_rename_map.get(n, n)
-                for n in get_snapshot_spring_roots_and_colliders(armature_obj)
-            }
-
+        vrm_collider_bones = {
+            "Root",
+            "Pelvis",
+            "Hips",
+            "Spine",
+            "Chest",
+            "UpperChest",
+            "Head",
+            "UpperLegL",
+            "UpperLegR",
+            "LowerLegL",
+            "LowerLegR",
+            "FootL",
+            "FootR",
+            "UpperArmL",
+            "UpperArmR",
+            "LowerArmL",
+            "LowerArmR",
+            "HandL",
+            "HandR",
+        }
+        spring_roots = {
+            final_rename_map.get(n, n)
+            for n in get_snapshot_spring_roots_and_colliders(armature_obj)
+        }
         protected_human_base = (
-            set(assigned.values()) | {"Root", "Pelvis"} | collider_bones
+            set(assigned.values()) | vrm_collider_bones | spring_roots
         )
 
         budget_cnt, budget_map, surviving_spring_bones = (
@@ -404,6 +427,8 @@ def run(
                 "chest",
                 "upperChest",
                 "head",
+                "leftEye",
+                "rightEye",
                 "leftUpperArm",
                 "rightUpperArm",
                 "leftUpperLeg",

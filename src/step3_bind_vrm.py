@@ -1,8 +1,12 @@
+import math
 import re
 
 import bpy
+import numpy as np
+from mathutils import Matrix, Vector
 
 from step2_shapekey import get_armature_and_shape_meshes
+from utils.skeleton_utils import collect_weighted_bone_names, get_bound_meshes
 
 
 def is_mouth_key(name: str) -> bool:
@@ -28,6 +32,7 @@ def is_eye_closing_key(name: str) -> bool:
             "にこり",
             "眨眼",
             "闭眼",
+            "閉眼",
         ]
     )
 
@@ -39,12 +44,14 @@ def get_key_weight(key_name: str, is_vrm0: bool) -> float:
 
 def strip_category_prefix(name: str) -> str:
     s = re.sub(
-        r"^[【\[（(](?:口|嘴|眼|目|眉|顔|脸|表情|lip|mouth|eye|face)[】\]）)]\s*",
+        r"^[【\[（(](?:口|嘴|眼|目|眉|顔|顏|脸|表情|lip|mouth|eye|face)[】\]）)]\s*",
         "",
         name,
         flags=re.IGNORECASE,
     )
-    s = re.sub(r"^(?:口|嘴|眼|目|眉|顔|脸|表情)[_\-:\s]+", "", s, flags=re.IGNORECASE)
+    s = re.sub(
+        r"^(?:口|嘴|眼|目|眉|顔|顏|脸|表情)[_\-:\s]+", "", s, flags=re.IGNORECASE
+    )
     return s.strip()
 
 
@@ -139,6 +146,26 @@ def set_vrm1_override(expr_item, attr_name, target_value="block"):
         pass
 
 
+def set_enum_ci(prop_owner, prop_name, target_value):
+    if not prop_owner or not hasattr(prop_owner, prop_name):
+        return False
+    try:
+        prop = prop_owner.bl_rna.properties.get(prop_name)
+        if prop and prop.type == "ENUM":
+            t_low = target_value.lower()
+            for item in prop.enum_items:
+                if item.identifier.lower() == t_low:
+                    setattr(prop_owner, prop_name, item.identifier)
+                    return True
+    except Exception:
+        pass
+    try:
+        setattr(prop_owner, prop_name, target_value)
+        return True
+    except Exception:
+        return False
+
+
 def is_mesh_bound_to_armature(obj, armature_obj):
     if obj.parent == armature_obj:
         return True
@@ -148,12 +175,255 @@ def is_mesh_bound_to_armature(obj, armature_obj):
     return False
 
 
+def synthesize_look_shape_keys_from_eye_bones(
+    armature_obj, mesh_objs, missing_dirs, deg_v=10.0, deg_h=12.0
+):
+    """当模型缺少 look 形态键时，基于 LeftEye / RightEye 眼骨权重与枢轴自动烘焙真实的视线形态键"""
+    if not missing_dirs:
+        return {}
+
+    bones = armature_obj.data.bones
+    eye_l_b = bones.get("LeftEye")
+    eye_r_b = bones.get("RightEye")
+    if not eye_l_b and not eye_r_b:
+        return {}
+
+    up_axis = Vector((0.0, 0.0, 1.0))
+    if eye_l_b and eye_r_b:
+        left_axis = eye_l_b.head_local - eye_r_b.head_local
+        left_axis = (
+            left_axis.normalized()
+            if left_axis.length > 1e-4
+            else Vector((1.0, 0.0, 0.0))
+        )
+    else:
+        left_axis = Vector((1.0, 0.0, 0.0))
+
+    fwd_axis = left_axis.cross(up_axis)
+    fwd_axis = (
+        fwd_axis.normalized() if fwd_axis.length > 1e-4 else Vector((0.0, -1.0, 0.0))
+    )
+    up_axis = fwd_axis.cross(left_axis).normalized()
+
+    rad_v = math.radians(deg_v)
+    rad_h = math.radians(deg_h)
+    rot_map = {
+        "look_up": Matrix.Rotation(-rad_v, 3, left_axis),
+        "look_down": Matrix.Rotation(+rad_v, 3, left_axis),
+        "look_left": Matrix.Rotation(+rad_h, 3, up_axis),
+        "look_right": Matrix.Rotation(-rad_h, 3, up_axis),
+    }
+
+    synthesized = {d: [] for d in missing_dirs}
+    bound_meshes = get_bound_meshes(armature_obj)
+    arm_inv = armature_obj.matrix_world.inverted()
+
+    for mesh_obj in bound_meshes:
+        if not mesh_obj.data or not mesh_obj.vertex_groups:
+            continue
+        vg_l = mesh_obj.vertex_groups.get("LeftEye")
+        vg_r = mesh_obj.vertex_groups.get("RightEye")
+        idx_l = vg_l.index if vg_l else -1
+        idx_r = vg_r.index if vg_r else -1
+        if idx_l < 0 and idx_r < 0:
+            continue
+
+        eye_verts = []
+        for v in mesh_obj.data.vertices:
+            wl = 0.0
+            wr = 0.0
+            for g in v.groups:
+                if g.group == idx_l and g.weight > 0.001:
+                    wl = g.weight
+                elif g.group == idx_r and g.weight > 0.001:
+                    wr = g.weight
+            if wl > 0.001 or wr > 0.001:
+                if wl >= wr and eye_l_b is not None:
+                    eye_verts.append((v.index, min(1.0, wl), True))
+                elif eye_r_b is not None:
+                    eye_verts.append((v.index, min(1.0, wr), False))
+
+        if not eye_verts:
+            continue
+
+        if not mesh_obj.data.shape_keys:
+            mesh_obj.shape_key_add(name="Basis", from_mix=False)
+        if mesh_obj not in mesh_objs:
+            mesh_objs.append(mesh_obj)
+
+        basis_kb = mesh_obj.data.shape_keys.key_blocks[0]
+        n_verts = len(mesh_obj.data.vertices)
+        basis_flat = np.empty(n_verts * 3, dtype=np.float32)
+        basis_kb.data.foreach_get("co", basis_flat)
+        basis_pts = basis_flat.reshape((n_verts, 3))
+
+        to_arm = arm_inv @ mesh_obj.matrix_world
+        to_mesh = to_arm.inverted()
+
+        # 若眼骨枢轴贴在平面瞳孔上（前向距 < 4mm），自动后移 15mm 作为眼球旋转中心
+        def _safe_eye_pivot(eye_b, is_left_flag):
+            if not eye_b:
+                return Vector((0.0, 0.0, 0.0))
+            depths = [
+                (
+                    (
+                        to_arm
+                        @ Vector(
+                            (
+                                float(basis_pts[vi, 0]),
+                                float(basis_pts[vi, 1]),
+                                float(basis_pts[vi, 2]),
+                            )
+                        )
+                    )
+                    - eye_b.head_local
+                ).dot(fwd_axis)
+                for vi, _, il in eye_verts
+                if il == is_left_flag
+            ]
+            if depths and (sum(depths) / len(depths)) < 0.004:
+                return eye_b.head_local - fwd_axis * 0.015
+            return eye_b.head_local.copy()
+
+        pivot_l = _safe_eye_pivot(eye_l_b, True)
+        pivot_r = _safe_eye_pivot(eye_r_b, False)
+
+        existing_names = {k.name for k in mesh_obj.data.shape_keys.key_blocks}
+        for dir_key in missing_dirs:
+            rot_mat = rot_map[dir_key]
+            sk_name = dir_key
+            idx = 1
+            while sk_name in existing_names:
+                sk_name = f"{dir_key}_{idx}"
+                idx += 1
+            existing_names.add(sk_name)
+
+            kb = mesh_obj.shape_key_add(name=sk_name, from_mix=False)
+            kb.value = 0.0
+
+            pts = basis_pts.copy()
+            for v_idx, w, is_left in eye_verts:
+                p_arm = to_arm @ Vector(
+                    (
+                        float(basis_pts[v_idx, 0]),
+                        float(basis_pts[v_idx, 1]),
+                        float(basis_pts[v_idx, 2]),
+                    )
+                )
+                piv = pivot_l if is_left else pivot_r
+                p_rot = piv + (rot_mat @ (p_arm - piv))
+                p_out = to_mesh @ p_arm.lerp(p_rot, w)
+                pts[v_idx, 0] = p_out.x
+                pts[v_idx, 1] = p_out.y
+                pts[v_idx, 2] = p_out.z
+
+            kb.data.foreach_set("co", pts.reshape(-1))
+            synthesized[dir_key].append((mesh_obj, sk_name))
+
+        mesh_obj.data.update()
+        print(
+            f"   👁️ [视线形态键烘焙] 已从眼骨权重({len(eye_verts)}点)为 [{mesh_obj.name}] 生成 {list(missing_dirs)}"
+        )
+
+    return synthesized
+
+
+def configure_vrm_look_at(armature_obj, look_expr_pairs):
+    """完整配置 VRM 1.0 LookAt 与 VRM 0.x 视线参数"""
+    ext = getattr(armature_obj.data, "vrm_addon_extension", None)
+    if not ext:
+        return
+
+    bones = armature_obj.data.bones
+    bound_meshes = get_bound_meshes(armature_obj)
+    weighted = collect_weighted_bone_names(armature_obj, bound_meshes=bound_meshes)
+
+    head_b = bones.get("Head")
+    eye_l_b = bones.get("LeftEye")
+    eye_r_b = bones.get("RightEye")
+    w_eye_l = weighted.get("LeftEye", 0)
+    w_eye_r = weighted.get("RightEye", 0)
+
+    has_eye_bones = bool(eye_l_b and eye_r_b)
+    has_weighted_eyes = bool(has_eye_bones and (w_eye_l > 0 or w_eye_r > 0))
+    has_look_exprs = any(bool(p) for p in look_expr_pairs)
+
+    if has_weighted_eyes:
+        look_type = "bone"
+    elif has_look_exprs:
+        look_type = "expression"
+    else:
+        look_type = "bone"
+
+    if head_b and eye_l_b and eye_r_b:
+        eye_mid = (eye_l_b.head_local + eye_r_b.head_local) * 0.5
+        off_vec = eye_mid - head_b.head_local
+    else:
+        off_vec = Vector((0.0, -0.06, 0.06))
+
+    look_at = getattr(ext.vrm1, "look_at", None) if hasattr(ext, "vrm1") else None
+    if look_at is not None:
+        if hasattr(look_at, "type"):
+            set_enum_ci(look_at, "type", look_type)
+        elif hasattr(look_at, "look_at_type"):
+            set_enum_ci(look_at, "look_at_type", look_type)
+
+        if hasattr(look_at, "offset_from_head_bone"):
+            look_at.offset_from_head_bone = (
+                float(off_vec.x),
+                float(off_vec.y),
+                float(off_vec.z),
+            )
+
+        out_scale = 10.0 if look_type == "bone" else 1.0
+        for rm_name in (
+            "range_map_horizontal_inner",
+            "range_map_horizontal_outer",
+            "range_map_vertical_down",
+            "range_map_vertical_up",
+        ):
+            rm = getattr(look_at, rm_name, None)
+            if rm is not None:
+                if hasattr(rm, "input_max_value"):
+                    rm.input_max_value = 90.0
+                if hasattr(rm, "output_scale"):
+                    rm.output_scale = out_scale
+
+    fp0 = getattr(ext.vrm0, "first_person", None) if hasattr(ext, "vrm0") else None
+    if fp0 is not None:
+        if hasattr(fp0, "look_at_type_name"):
+            set_enum_ci(
+                fp0,
+                "look_at_type_name",
+                "Bone" if look_type == "bone" else "BlendShape",
+            )
+        if hasattr(fp0, "first_person_bone") and hasattr(
+            fp0.first_person_bone, "bone_name"
+        ):
+            if head_b:
+                fp0.first_person_bone.bone_name = head_b.name
+        if hasattr(fp0, "first_person_bone_offset"):
+            fp0.first_person_bone_offset = (
+                float(off_vec.x),
+                float(off_vec.y),
+                float(off_vec.z),
+            )
+
+    print(
+        f"   👀 [LookAt 绑定] mode={look_type} | "
+        f"眼骨=({eye_l_b.name if eye_l_b else 'None'}[{w_eye_l}v], "
+        f"{eye_r_b.name if eye_r_b else 'None'}[{w_eye_r}v]) | "
+        f"视线形态键={sum(1 for p in look_expr_pairs if p)}/4 | "
+        f"offset=({off_vec.x:.3f}, {off_vec.y:.3f}, {off_vec.z:.3f})"
+    )
+
+
 def run():
-    print(">>> [步骤 3/4] 开始将标准表情绑定到 VRM 表情系统中...")
+    print(">>> [步骤 3/4] 开始将标准表情与视线绑定到 VRM 系统中...")
 
     armature_obj, mesh_objs = get_armature_and_shape_meshes()
-    if not armature_obj or not mesh_objs:
-        print("⚠️ 警告：未找到骨骼或含形态键网格，跳过 VRM 绑定。")
+    if not armature_obj:
+        print("⚠️ 警告：未找到骨骼，跳过 VRM 绑定。")
         return
 
     ext = getattr(armature_obj.data, "vrm_addon_extension", None)
@@ -170,6 +440,21 @@ def run():
         if kb.name.lower() not in ("basis", "base", "基础", "ベース")
     ]
     print(f"   📝 [原始形态键总览({len(all_keys)}个)] {all_keys}")
+
+    neutral_pairs = match_keys_in_meshes(
+        mesh_objs,
+        exact_names=(
+            "neutral",
+            "通常",
+            "真顔",
+            "無表情",
+            "无表情",
+            "normal",
+            "default",
+        ),
+        substrings=(),
+        prefer_first_per_mesh=True,
+    )
 
     lip_a = match_keys_in_meshes(
         mesh_objs,
@@ -281,9 +566,18 @@ def run():
             "Eye_Close",
             "眨眼",
             "闭眼",
+            "閉眼",
             "双眼",
         ),
-        substrings=("まばたき", "目閉じ", "Eye_Blink", "Eye_Close", "眨眼", "闭眼"),
+        substrings=(
+            "まばたき",
+            "目閉じ",
+            "Eye_Blink",
+            "Eye_Close",
+            "眨眼",
+            "闭眼",
+            "閉眼",
+        ),
         exclude_substrings=("_L", "_R", "右", "左", "left", "right", "笑", "smile"),
         prefer_first_per_mesh=True,
     )
@@ -347,7 +641,163 @@ def run():
         prefer_first_per_mesh=True,
     )
 
-    # happy 优先选 笑い / 笑顔 / happy；若 笑い 有嘴角异常可后续切为 にこり + 口角上げ
+    look_excl = (
+        "blink",
+        "wink",
+        "ウィンク",
+        "ウインク",
+        "まばたき",
+        "眉",
+        "brow",
+        "close",
+        "笑",
+        "怒",
+        "口",
+        "lip",
+    )
+    look_up_pairs = match_keys_in_meshes(
+        mesh_objs,
+        exact_names=(
+            "look_up",
+            "lookup",
+            "vrc.look_up",
+            "EyeLookUp",
+            "Eye_Look_Up",
+            "Eye_Up",
+            "目上",
+            "上目",
+            "視線上",
+            "视线上",
+            "瞳上",
+            "上向き",
+            "上見",
+            "上看",
+        ),
+        substrings=(
+            "look_up",
+            "lookup",
+            "EyeLookUp",
+            "Eye_Up",
+            "視線上",
+            "视线上",
+            "上向き",
+            "目上",
+        ),
+        exclude_substrings=look_excl,
+        prefer_first_per_mesh=True,
+    )
+    look_down_pairs = match_keys_in_meshes(
+        mesh_objs,
+        exact_names=(
+            "look_down",
+            "lookdown",
+            "vrc.look_down",
+            "EyeLookDown",
+            "Eye_Look_Down",
+            "Eye_Down",
+            "目下",
+            "下目",
+            "視線下",
+            "视线下",
+            "瞳下",
+            "下向き",
+            "下見",
+            "下看",
+        ),
+        substrings=(
+            "look_down",
+            "lookdown",
+            "EyeLookDown",
+            "Eye_Down",
+            "視線下",
+            "视线下",
+            "下向き",
+            "目下",
+        ),
+        exclude_substrings=look_excl,
+        prefer_first_per_mesh=True,
+    )
+    look_left_pairs = match_keys_in_meshes(
+        mesh_objs,
+        exact_names=(
+            "look_left",
+            "lookleft",
+            "vrc.look_left",
+            "EyeLookLeft",
+            "Eye_Look_Left",
+            "Eye_Left",
+            "目左",
+            "視線左",
+            "视线左",
+            "瞳左",
+            "左向き",
+            "左見",
+            "左看",
+        ),
+        substrings=(
+            "look_left",
+            "lookleft",
+            "EyeLookLeft",
+            "Eye_Left",
+            "視線左",
+            "视线左",
+            "左向き",
+            "目左",
+        ),
+        exclude_substrings=look_excl,
+        prefer_first_per_mesh=True,
+    )
+    look_right_pairs = match_keys_in_meshes(
+        mesh_objs,
+        exact_names=(
+            "look_right",
+            "lookright",
+            "vrc.look_right",
+            "EyeLookRight",
+            "Eye_Look_Right",
+            "Eye_Right",
+            "目右",
+            "視線右",
+            "视线右",
+            "瞳右",
+            "右向き",
+            "右見",
+            "右看",
+        ),
+        substrings=(
+            "look_right",
+            "lookright",
+            "EyeLookRight",
+            "Eye_Right",
+            "視線右",
+            "视线右",
+            "右向き",
+            "目右",
+        ),
+        exclude_substrings=look_excl,
+        prefer_first_per_mesh=True,
+    )
+
+    # 若模型只有眼骨、没有自带视线形态键，则由眼骨旋转自动烘焙 look_up/down/left/right 形态键
+    missing_look_dirs = []
+    if not look_up_pairs:
+        missing_look_dirs.append("look_up")
+    if not look_down_pairs:
+        missing_look_dirs.append("look_down")
+    if not look_left_pairs:
+        missing_look_dirs.append("look_left")
+    if not look_right_pairs:
+        missing_look_dirs.append("look_right")
+
+    if missing_look_dirs:
+        synth = synthesize_look_shape_keys_from_eye_bones(
+            armature_obj, mesh_objs, missing_look_dirs
+        )
+        look_up_pairs = look_up_pairs or synth.get("look_up", [])
+        look_down_pairs = look_down_pairs or synth.get("look_down", [])
+        look_left_pairs = look_left_pairs or synth.get("look_left", [])
+        look_right_pairs = look_right_pairs or synth.get("look_right", [])
+
     joy_pairs = match_keys_in_meshes(
         mesh_objs,
         exact_names=(
@@ -386,7 +836,6 @@ def run():
         )
     joy_used = [k for _, k in joy_pairs]
 
-    # relaxed 优先匹配 楽しい/楽/ほほえみ/微笑み，若无则使用未给 happy 用过的 にこり / 笑い目（禁用易穿模黑眼的 なごみ）
     fun_pairs = match_keys_in_meshes(
         mesh_objs,
         exact_names=(
@@ -400,6 +849,10 @@ def run():
             "にっこり",
             "笑い目",
             "うっとり",
+            "慈愛",
+            "和み",
+            "なごみ",
+            "穏やか",
             "relaxed",
             "fun",
             "relax",
@@ -413,21 +866,14 @@ def run():
             "微笑",
             "にこり",
             "うっとり",
+            "慈愛",
+            "なごみ",
+            "和み",
             "Relax",
             "Fun",
             "放松",
         ),
-        exclude_substrings=(
-            "mouth",
-            "lip",
-            "口",
-            "嘴",
-            "右",
-            "左",
-            "_L",
-            "_R",
-            "なごみ",
-        ),
+        exclude_substrings=("mouth", "lip", "口", "嘴", "右", "左", "_L", "_R"),
         exclude_exact=joy_used,
         prefer_first_per_mesh=True,
     )
@@ -444,8 +890,11 @@ def run():
         exact_names=(
             "悲しい",
             "悲しみ",
+            "悲しむ",
+            "悲し",
             "哀",
             "困る",
+            "困り",
             "sorrow",
             "sad",
             "悲伤",
@@ -456,12 +905,16 @@ def run():
         substrings=(
             "悲しい",
             "悲しみ",
+            "悲しむ",
+            "悲し",
             "Sorrow",
             "Sad",
             "悲伤",
             "伤心",
+            "难过",
             "委屈",
             "困る",
+            "困り",
         ),
         exclude_substrings=("右", "左", "_L", "_R"),
         prefer_first_per_mesh=True,
@@ -485,7 +938,7 @@ def run():
     )
 
     STANDARD_MAP_VRM0 = {
-        "neutral": [],
+        "neutral": neutral_pairs,
         "a": lip_a,
         "i": lip_i,
         "u": lip_u,
@@ -494,6 +947,10 @@ def run():
         "blink": blink_all,
         "blink_l": blink_l,
         "blink_r": blink_r,
+        "lookup": look_up_pairs,
+        "lookdown": look_down_pairs,
+        "lookleft": look_left_pairs,
+        "lookright": look_right_pairs,
         "joy": joy_pairs,
         "angry": angry_pairs,
         "sorrow": sorrow_pairs,
@@ -501,7 +958,7 @@ def run():
     }
 
     STANDARD_MAP_VRM1 = {
-        "neutral": [],
+        "neutral": neutral_pairs,
         "aa": lip_a,
         "ih": lip_i,
         "ou": lip_u,
@@ -510,6 +967,10 @@ def run():
         "blink": blink_all,
         "blink_left": blink_l,
         "blink_right": blink_r,
+        "look_up": look_up_pairs,
+        "look_down": look_down_pairs,
+        "look_left": look_left_pairs,
+        "look_right": look_right_pairs,
         "happy": joy_pairs,
         "angry": angry_pairs,
         "sad": sorrow_pairs,
@@ -520,18 +981,21 @@ def run():
     bound_pairs_set = set()
     matched_presets = 0
     for preset_name, pairs in STANDARD_MAP_VRM1.items():
-        if pairs or preset_name == "neutral":
+        if pairs:
             matched_presets += 1
             print(f"   🎭 [映射] {preset_name} -> {[k for _, k in pairs]}")
         for m_obj, k_name in pairs:
             bound_pairs_set.add((m_obj.name, k_name))
+
+    if not neutral_pairs:
+        print("   ℹ️ [预设] neutral 使用网格默认 Basis 状态（不绑定冗余空形态键）")
 
     if hasattr(ext, "vrm0") and hasattr(ext.vrm0, "blend_shape_master"):
         vrm0_groups = ext.vrm0.blend_shape_master.blend_shape_groups
         vrm0_groups.clear()
 
         for preset_name, pairs in STANDARD_MAP_VRM0.items():
-            if not pairs and preset_name != "neutral":
+            if not pairs:
                 continue
             group = vrm0_groups.add()
             group.name = preset_name
@@ -579,8 +1043,13 @@ def run():
         if hasattr(ext.vrm1.expressions, "custom"):
             ext.vrm1.expressions.custom.clear()
 
+    configure_vrm_look_at(
+        armature_obj,
+        (look_up_pairs, look_down_pairs, look_left_pairs, look_right_pairs),
+    )
+
     print(
-        f"✅ [步骤 3/4] 表情绑定完成！共激活 {matched_presets} 个标准预设，保护 {len(bound_pairs_set)} 个核心形态键。"
+        f"✅ [步骤 3/4] 表情与视线绑定完成！共绑定 {matched_presets} 个有效表情预设，保护 {len(bound_pairs_set)} 个核心形态键。"
     )
 
     print(">>> [步骤 3.5/4] 开始清理未调用的冗余形态键与 NLA 动画...")
