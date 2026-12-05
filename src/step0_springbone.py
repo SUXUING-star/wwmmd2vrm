@@ -1,9 +1,6 @@
-# --- step0_springbone.py ---
-
 import json
 
 import bpy
-from utils.vrm_springbone_builder import build_vrm1_spring_bones
 
 from step1_bone_map import is_physics_or_spring_bone
 from utils.spring_utils import (
@@ -14,22 +11,26 @@ from utils.spring_utils import (
     collect_linear_chains,
     collect_weighted_bones,
     detect_model_forward_axis,
-    extract_mmd_joint_hints,
     is_bust_bone_name,
     is_excluded_from_spring,
 )
+from utils.vrm_springbone_builder import build_vrm1_spring_bones
 
 _classify_spring_part = classify_spring_part
 
 
-def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=False):
+def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=True):
     armature_obj = armature_obj or next(
         (o for o in bpy.data.objects if o.type == "ARMATURE"), None
     )
     if not armature_obj:
         return False
-    if not overwrite and SNAPSHOT_PROP in armature_obj:
-        return True
+
+    if SNAPSHOT_PROP in armature_obj:
+        try:
+            del armature_obj[SNAPSHOT_PROP]
+        except Exception:
+            pass
 
     bones = armature_obj.data.bones
     fwd_dir = detect_model_forward_axis(bones)
@@ -54,7 +55,6 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=False):
     rigid_bodies = [
         o for o in bpy.data.objects if getattr(o, "mmd_type", "NONE") == "RIGID_BODY"
     ]
-    joints = [o for o in bpy.data.objects if getattr(o, "mmd_type", "NONE") == "JOINT"]
 
     if not rigid_bodies:
         physics_bones = {
@@ -76,10 +76,7 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=False):
         springs = []
         for idx, ch in enumerate(chains):
             part = classify_chain_part_spatial(ch, bones, fwd_dir)
-            j_list = []
-            for b in ch:
-                hit_r, sp_norm = extract_mmd_joint_hints(None, None, part=part)
-                j_list.append({"bone": b.name, "hit_radius": hit_r, "sp_norm": sp_norm})
+            j_list = [{"bone": b.name} for b in ch]
             springs.append(
                 {
                     "name": f"Spring_{ch[0].name}_{idx}",
@@ -96,12 +93,6 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=False):
         return True
 
     weighted_bones = collect_weighted_bones(armature_obj)
-    joint_by_rigid = {}
-    for j_obj in joints:
-        rbc = getattr(j_obj, "rigid_body_constraint", None)
-        if rbc and rbc.object2:
-            joint_by_rigid[rbc.object2] = j_obj
-
     bone_to_rigid = {}
     skipped_mmd_cols = 0
 
@@ -114,7 +105,6 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=False):
             continue
         rb_type = str(getattr(mmd_rb, "type", "0"))
         if rb_type == "0":
-            # 直接丢弃 MMD 空气身体刚体，后续完全按 VRM 骨架 + 网格重建碰撞体
             skipped_mmd_cols += 1
             continue
         prev = bone_to_rigid.get(raw_bone_name)
@@ -142,16 +132,9 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=False):
     total_joints = 0
     cat_counts = {}
     for idx, ch in enumerate(chains):
-        joint_specs = []
         part = classify_chain_part_spatial(ch, bones, fwd_dir)
         cat_counts[part] = cat_counts.get(part, 0) + 1
-        for b in ch:
-            rb_obj = bone_to_rigid.get(b.name)
-            j_obj = joint_by_rigid.get(rb_obj) if rb_obj else None
-            hit_r, sp_norm = extract_mmd_joint_hints(rb_obj, j_obj, part=part)
-            joint_specs.append(
-                {"bone": b.name, "hit_radius": hit_r, "sp_norm": sp_norm}
-            )
+        joint_specs = [{"bone": b.name} for b in ch]
         total_joints += len(joint_specs)
         springs.append(
             {
@@ -162,14 +145,14 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=False):
         )
 
     snap = {
-        "mode": "mmd_topology_only",
+        "mode": "mmd_pure_topology",
         "center_bone": center_bone_name,
         "springs": springs,
     }
     armature_obj[SNAPSHOT_PROP] = json.dumps(snap, ensure_ascii=False)
     print(
-        f"   🌸 [SpringBone 快照] 提取 {len(springs)} 条弹簧链（{total_joints} 个关节, 分布={cat_counts}, 补全胸链={len(extra_bust_chains)}），"
-        f"已丢弃 {skipped_mmd_cols} 个原 MMD 静态刚体（改由 VRM 网格重算）。"
+        f"   🌸 [SpringBone 快照] 提取 {len(springs)} 条纯拓扑弹簧链（{total_joints} 个关节, 分布={cat_counts}），"
+        f"已剔除所有 MMD 脏刚度/脏重力参数。"
     )
     return True
 

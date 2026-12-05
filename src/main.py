@@ -1,15 +1,38 @@
+# --- main.py ---
+
+import importlib
 import os
+import sys
 
 import bpy
 
-import step0_clean
-import step1_skeleton
-import step2_shapekey
-import step3_bind_vrm
-import step4_bake_texture
-import step5_mtoon_materials
-import step6_metadata
-import step_vrma
+
+def _reload_pipeline_modules():
+    """强制清除 sys.modules 模块缓存，解决 Blender 环境下修改 .py 脚本不生效的结构性问题。"""
+    targets = [
+        "utils.spring_utils",
+        "utils.spring_solver",
+        "utils.skeleton_utils",
+        "utils.vrm_skirt_rig",
+        "utils.vrm_springbone_builder",
+        "step0_mat_map",
+        "step0_springbone",
+        "step0_clean",
+        "step1_bone_map",
+        "step1_skeleton",
+        "step2_shapekey",
+        "step3_bind_vrm",
+        "step4_bake_texture",
+        "step5_mtoon_materials",
+        "step_vrma",
+        "step6_metadata",
+    ]
+    for mod_name in targets:
+        if mod_name in sys.modules and sys.modules[mod_name] is not None:
+            try:
+                importlib.reload(sys.modules[mod_name])
+            except Exception:
+                sys.modules.pop(mod_name, None)
 
 
 def resolve_config_paths(config):
@@ -52,6 +75,18 @@ def resolve_config_paths(config):
 
 
 def run(config):
+    # 入口第一步：强制 reload 所有工具包与步骤模块
+    _reload_pipeline_modules()
+
+    import step0_clean
+    import step1_skeleton
+    import step2_shapekey
+    import step3_bind_vrm
+    import step4_bake_texture
+    import step5_mtoon_materials
+    import step6_metadata
+    import step_vrma
+
     config = resolve_config_paths(config)
 
     jp = config["jp_name"]

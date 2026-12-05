@@ -6,7 +6,6 @@ import bpy
 
 from step0_springbone import (
     SNAPSHOT_PROP,
-    apply_mmd_spring_snapshot_to_vrm,
     get_snapshot_spring_roots_and_colliders,
     snapshot_mmd_physics_to_armature,
 )
@@ -33,6 +32,7 @@ from utils.skeleton_utils import (
     safe_rename_bone,
     validate_and_assign_vrm_humanoid,
 )
+from utils.vrm_springbone_builder import build_vrm1_spring_bones
 
 
 def run(
@@ -46,7 +46,14 @@ def run(
     print(">>> [步骤 1] 规整 MMD 骨骼命名、保护弹簧骨与校验躯干/脚踝/眼部链路...")
     armature_obj = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
     if armature_obj:
-        snapshot_mmd_physics_to_armature(armature_obj, overwrite=False)
+        # 第一道闸门：彻底粉碎历史残存快照
+        if SNAPSHOT_PROP in armature_obj:
+            try:
+                del armature_obj[SNAPSHOT_PROP]
+            except Exception:
+                pass
+
+        snapshot_mmd_physics_to_armature(armature_obj, overwrite=True)
 
         bound_meshes = get_bound_meshes(armature_obj)
         ensure_object_mode(armature_obj)
@@ -412,7 +419,23 @@ def run(
                 armature_obj, skip_toes=skip_toes
             )
 
-        apply_mmd_spring_snapshot_to_vrm(armature_obj, rename_map=final_rename_map)
+        snap_data = {}
+        if SNAPSHOT_PROP in armature_obj:
+            try:
+                snap_data = json.loads(armature_obj[SNAPSHOT_PROP])
+            except Exception:
+                snap_data = {}
+
+        # 直接由构建器完成归一化物理装配，覆盖写入
+        build_vrm1_spring_bones(
+            armature_obj, snap_data, rename_map=final_rename_map, overwrite=True
+        )
+
+        # 第二道闸门：装配完成后立刻销毁快照，严禁残留
+        try:
+            del armature_obj[SNAPSHOT_PROP]
+        except Exception:
+            pass
 
         protected_spring_final = collect_existing_spring_bone_names(armature_obj)
         spring_cand_cnt = sum(
