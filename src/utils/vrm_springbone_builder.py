@@ -26,10 +26,47 @@ from utils.vrm_skirt_rig import (
 )
 
 
+def _compute_vrm_physics_params(part: str, seg_lens):
+    """VRM 1.0 快速跑动高阻尼防甩动参数。"""
+    m = len(seg_lens)
+    denom = max(1, m - 1)
+    chain_density = (float(m) / 2.0) ** 0.45
+
+    if part == "hair":
+        base_k, k_min, k_max, base_d, base_g = 0.85, 0.50, 1.30, 0.52, 0.015
+    elif part == "bangs":
+        base_k, k_min, k_max, base_d, base_g = 1.60, 1.00, 2.20, 0.58, 0.005
+    elif part == "bust":
+        base_k, k_min, k_max, base_d, base_g = 3.20, 2.20, 4.50, 0.68, 0.000
+    elif part == "strap_accessory":
+        base_k, k_min, k_max, base_d, base_g = 2.50, 1.60, 3.50, 0.65, 0.000
+    elif part in ("front_skirt", "side_skirt", "skirt"):
+        base_k, k_min, k_max, base_d, base_g = 1.25, 0.60, 1.80, 0.58, 0.060
+    elif part == "sleeve":
+        base_k, k_min, k_max, base_d, base_g = 1.10, 0.50, 1.60, 0.55, 0.020
+    else:  # other
+        base_k, k_min, k_max, base_d, base_g = 1.20, 0.50, 1.80, 0.58, 0.010
+
+    out = []
+    for i, l_i in enumerate(seg_lens):
+        t = i / denom if m > 1 else 0.0
+        k_taper = 1.12 - 0.30 * t
+        d_taper = 0.95 + 0.10 * t
+
+        len_factor = max(0.65, min(1.35, (l_i / 0.065) ** 0.35))
+        raw_k = base_k * chain_density * len_factor * k_taper
+
+        final_k = max(k_min, min(k_max, raw_k))
+        final_d = max(0.40, min(0.75, base_d * d_taper))
+        final_g = base_g
+        out.append((final_k, final_d, final_g))
+
+    return out + [out[-1]]
+
+
 def _verify_skirt_leg_lift_response(
     bones, arm_mat, avg_arm_scale, body_specs, built_spring_data
 ):
-    """按 VRM 1.0 VRMSpringBoneJoint 实际契约（含 parentWorld 旋转 restAxis）模拟左腿前抬 75°。"""
     if "UpperLegL" not in bones:
         return
     leg_piv = arm_mat @ bones["UpperLegL"].head_local
@@ -53,7 +90,7 @@ def _verify_skirt_leg_lift_response(
             continue
         rb = bones[ch["joints"][0]["bone"]]
         p_name = rb.parent.name if rb.parent else "None"
-        front_diag.append(f"{cat}:{rb.name}(parent={p_name})")
+        front_diag.append(f"{cat}:{rb.name}(p={p_name})")
 
         pts_rest = [arm_mat @ bones[j["bone"]].head_local for j in ch["joints"]]
         m = len(pts_rest) - 1
@@ -138,7 +175,7 @@ def _verify_skirt_leg_lift_response(
 def build_vrm1_spring_bones(
     armature_obj, snapshot_data, rename_map=None, overwrite=True
 ):
-    """VRM 1.0 SpringBone 组装器：调用 vrm_skirt_rig 重塑裙骨与碰撞体，然后写入 springs 与 colliderGroups。"""
+    """VRM 1.0 SpringBone 独立构建器。"""
     ext = getattr(armature_obj.data, "vrm_addon_extension", None)
     if not ext or not hasattr(ext, "spring_bone1"):
         return 0, 0
@@ -181,13 +218,8 @@ def build_vrm1_spring_bones(
                     dropped_zero_joints += 1
                     continue
             seen_b.add(bname)
-            valid_joints.append(
-                {
-                    "bone": bname,
-                    "hit_radius": float(j_spec.get("hit_radius", 0.012)),
-                    "sp_norm": float(j_spec.get("sp_norm", 0.35)),
-                }
-            )
+            valid_joints.append({"bone": bname})
+
         if not valid_joints:
             continue
         pre_chains.append(
@@ -199,7 +231,7 @@ def build_vrm1_spring_bones(
             }
         )
 
-    # 2. 重塑为 6 根对称大腿驱动直裙骨
+    # 2. 裙骨重塑
     pre_chains = rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes)
 
     # 3. 补全末端 Tip 骨
@@ -208,13 +240,7 @@ def build_vrm1_spring_bones(
     for ch in pre_chains:
         last_b = ch["joints"][-1]["bone"]
         if last_b in tip_map:
-            ch["joints"].append(
-                {
-                    "bone": tip_map[last_b],
-                    "hit_radius": ch["joints"][-1]["hit_radius"],
-                    "sp_norm": ch["joints"][-1]["sp_norm"],
-                }
-            )
+            ch["joints"].append({"bone": tip_map[last_b]})
 
     valid_chains = [ch for ch in pre_chains if len(ch["joints"]) >= 2]
     if tip_map:
@@ -398,27 +424,29 @@ def build_vrm1_spring_bones(
             ).length
             for i in range(len(v_joints) - 1)
         ]
-        avg_sp = sum(j["sp_norm"] for j in v_joints) / len(v_joints)
-        solved_params, _ = solve_chain_spring_params(
-            cat, seg_lens_chain, sp_norm=avg_sp
-        )
+
+        solved_params = _compute_vrm_physics_params(cat, seg_lens_chain)
 
         is_skirt = cat in ("front_skirt", "side_skirt", "skirt")
         joint_param_list = []
-        for idx_j, j_info in enumerate(v_joints):
+        for idx_j in range(len(v_joints)):
             k_i, d_i, g_i = solved_params[idx_j]
-            hit_r = j_info["hit_radius"]
             if ch.get("is_hip_skirt"):
-                hit_r = 0.024
-                # 挂接在 UpperLeg 上的前/侧裙骨需要足够回弹力跟随大腿姿态并柔顺滞后，降低重力防止下坠
-                if cat == "front_skirt":
-                    k_i = max(0.85, min(1.25, k_i))
-                    g_i = min(0.10, g_i)
-                elif cat == "side_skirt":
-                    k_i = max(0.60, min(0.95, k_i))
-                    g_i = min(0.12, g_i)
+                hit_r = 0.022
+                if idx_j == 0:
+                    k_i = 1.45 if cat == "front_skirt" else 1.25
+                    d_i = 0.58
+                    g_i = 0.05
+                else:
+                    k_i = 0.65
+                    d_i = 0.55
+                    g_i = 0.08
             elif is_skirt:
                 hit_r = 0.020 if idx_j == 0 else 0.028
+            elif cat in ("hair", "bangs"):
+                hit_r = 0.003
+            else:
+                hit_r = 0.015
             joint_param_list.append((hit_r, k_i, d_i, g_i))
 
         moving_pts = []
@@ -434,19 +462,15 @@ def build_vrm1_spring_bones(
         elif hasattr(sp, "name"):
             sp.name = sp_name
 
-        # 写入 springs[]
         root_bone_obj = bones[v_joints[0]["bone"]]
         valid_center = ""
-        # 头发、刘海、胸部绝不绑定 Hips 作为 center（保留完整的转头/晃动惯性）
-        if cat not in ("bust", "hair", "bangs"):
+        if is_skirt and not ch.get("is_hip_skirt"):
             for cand_c in ("Hips", "Pelvis", "Root"):
-                if cand_c in bones and (
-                    root_bone_obj == bones[cand_c]
-                    or is_ancestor(root_bone_obj, bones[cand_c])
-                ):
+                if cand_c in bones:
                     valid_center = cand_c
                     break
-        if valid_center and hasattr(sp, "center") and hasattr(sp.center, "bone_name"):
+
+        if hasattr(sp, "center") and hasattr(sp.center, "bone_name"):
             sp.center.bone_name = valid_center
 
         sp.joints.clear()
@@ -473,20 +497,19 @@ def build_vrm1_spring_bones(
             target_tags.extend(tags_by_region.get("thigh_bulge", []))
             target_tags.extend(tags_by_region.get("lower_leg", []))
             target_tags.extend(tags_by_region.get("hips", []))
-            target_tags.extend(tags_by_region.get("arms", []))
         elif cat == "sleeve":
             target_tags.extend(tags_by_region.get("arms", []))
             target_tags.extend(tags_by_region.get("torso", []))
-        elif cat in ("hair", "bangs"):
+        elif cat == "bangs":
             target_tags.extend(tags_by_region.get("head", []))
+        elif cat == "hair":
+            target_tags.extend(tags_by_region.get("head", []))
+            if "UpperChest" in tags_by_region.get("torso", []):
+                target_tags.append("UpperChest")
+        elif cat == "bust":
+            pass
+        else:
             target_tags.extend(tags_by_region.get("torso", []))
-            target_tags.extend(tags_by_region.get("arms", []))
-        elif cat == "other":
-            target_tags.extend(tags_by_region.get("upper_leg", []))
-            target_tags.extend(tags_by_region.get("thigh_bulge", []))
-            target_tags.extend(tags_by_region.get("lower_leg", []))
-            target_tags.extend(tags_by_region.get("torso", []))
-            target_tags.extend(tags_by_region.get("arms", []))
 
         sp.collider_groups.clear()
         added_uuids = set()

@@ -17,7 +17,7 @@ from utils.spring_utils import (
 
 
 def _measure_skirt_radial_and_hem(armature_obj, old_skirt_bones, bound_meshes, z_hip):
-    """测量原有裙摆网格在胯高到下摆之间的前/侧/后径距与下摆最低 Z，用于生成左右严格对称的裙骨位置。"""
+    """测量原有裙摆网格在胯高到真实下摆之间的前/侧/后径距与网格最低点 Z（100% 保持原始裙长）。"""
     arm_inv = armature_obj.matrix_world.inverted()
     bones = armature_obj.data.bones
     leg_l = bones.get("UpperLegL")
@@ -39,11 +39,11 @@ def _measure_skirt_radial_and_hem(armature_obj, old_skirt_bones, bound_meshes, z
         to_arm = arm_inv @ obj.matrix_world
         for v in obj.data.vertices:
             w = sum(g.weight for g in v.groups if g.group in vg_idxs)
-            if w < 0.25:
+            if w < 0.20:
                 continue
             p = to_arm @ v.co
             hem_zs.append(p.z)
-            if z_hip - 0.14 <= p.z <= z_hip + 0.01:
+            if z_hip - 0.20 <= p.z <= z_hip + 0.02:
                 d2 = Vector((p.x - cx, p.y - cy))
                 r_xy = d2.length
                 if r_xy < 0.03:
@@ -56,26 +56,20 @@ def _measure_skirt_radial_and_hem(armature_obj, old_skirt_bones, bound_meshes, z
                 else:
                     back_dists.append(r_xy)
 
-    z_hem = min(hem_zs) if hem_zs else (z_hip - 0.14)
-    z_hem = max(z_hip - 0.21, min(z_hip - 0.10, z_hem))
+    z_hem = min(hem_zs) if hem_zs else (z_hip - 0.25)
 
     r_front = _percentile(front_dists, 0.72) if len(front_dists) >= 8 else 0.130
     r_side = _percentile(side_dists, 0.72) if len(side_dists) >= 8 else 0.150
     r_back = _percentile(back_dists, 0.72) if len(back_dists) >= 8 else 0.140
 
-    r_front = max(0.125, min(0.175, r_front))
-    r_side = max(0.145, min(0.195, r_side))
-    r_back = max(0.125, min(0.180, r_back))
+    r_front = max(0.125, min(0.250, r_front))
+    r_side = max(0.145, min(0.280, r_side))
+    r_back = max(0.125, min(0.250, r_back))
     return cx, cy, fwd_2d, left_2d, r_front, r_side, r_back, z_hem
 
 
 def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
-    """参考标准 VRM 做法：
-    - 重建 6 根左右严格对称、以大腿根上缘为枢轴的直裙骨（Front/Side/Back × L/R）；
-    - Front_L/Side_L 挂接在 UpperLegL，Front_R/Side_R 挂接在 UpperLegR（原生 VRM 随腿同步抬升）；
-    - Back_L/R 挂接在 Pelvis；
-    - 权重过渡带严格放在枢轴 z_root 下方 [z_root - 0.045, z_root]，杜绝枢轴上方顶点反向扎进大腿沟。
-    """
+    """将裙骨重塑为 6 条【3 段式柔性布料链（3 节变形骨 b0/b1/b2 + 1 节 AuxTip，共 4 节点）】。"""
     skirt_indices = [
         i
         for i, ch in enumerate(pre_chains)
@@ -113,10 +107,20 @@ def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
         v = fwd_2d * (math.cos(rad) * radius) + left_2d * (math.sin(rad) * radius)
         return cx + v.x, cy + v.y
 
-    # 枢轴收紧贴合胯褶上缘（防止折叠时大腿沟露缝），末梢外扩到实测裙摆半径（消除静止重叠）
     r_root_front = min(0.078, r_front * 0.58)
     r_root_side = min(0.095, r_side * 0.62)
     r_root_back = min(0.082, r_back * 0.58)
+
+    z_m1 = z_root - 0.35 * (z_root - z_hem)
+    z_m2 = z_root - 0.70 * (z_root - z_hem)
+
+    r_m1_front = 0.67 * r_root_front + 0.33 * r_front
+    r_m1_side = 0.67 * r_root_side + 0.33 * r_side
+    r_m1_back = 0.67 * r_root_back + 0.33 * r_back
+
+    r_m2_front = 0.33 * r_root_front + 0.67 * r_front
+    r_m2_side = 0.33 * r_root_side + 0.67 * r_side
+    r_m2_back = 0.33 * r_root_back + 0.67 * r_back
 
     fh_lx, fh_ly = _polar_xy(r_root_front, +26.0)
     fh_rx, fh_ry = _polar_xy(r_root_front, -26.0)
@@ -124,6 +128,20 @@ def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
     sh_rx, sh_ry = _polar_xy(r_root_side, -85.0)
     bh_lx, bh_ly = _polar_xy(r_root_back, +148.0)
     bh_rx, bh_ry = _polar_xy(r_root_back, -148.0)
+
+    fm1_lx, fm1_ly = _polar_xy(r_m1_front, +26.0)
+    fm1_rx, fm1_ry = _polar_xy(r_m1_front, -26.0)
+    sm1_lx, sm1_ly = _polar_xy(r_m1_side, +85.0)
+    sm1_rx, sm1_ry = _polar_xy(r_m1_side, -85.0)
+    bm1_lx, bm1_ly = _polar_xy(r_m1_back, +148.0)
+    bm1_rx, bm1_ry = _polar_xy(r_m1_back, -148.0)
+
+    fm2_lx, fm2_ly = _polar_xy(r_m2_front, +26.0)
+    fm2_rx, fm2_ry = _polar_xy(r_m2_front, -26.0)
+    sm2_lx, sm2_ly = _polar_xy(r_m2_side, +85.0)
+    sm2_rx, sm2_ry = _polar_xy(r_m2_side, -85.0)
+    bm2_lx, bm2_ly = _polar_xy(r_m2_back, +148.0)
+    bm2_rx, bm2_ry = _polar_xy(r_m2_back, -148.0)
 
     ft_lx, ft_ly = _polar_xy(r_front, +26.0)
     ft_rx, ft_ry = _polar_xy(r_front, -26.0)
@@ -134,61 +152,84 @@ def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
 
     new_specs = [
         (
-            "SkirtHip_Front_L",
+            "Skirt_Front_L_0",
+            "Skirt_Front_L_1",
+            "Skirt_Front_L_2",
             "front_skirt",
             leg_l.name,
             Vector((fh_lx, fh_ly, z_root)),
+            Vector((fm1_lx, fm1_ly, z_m1)),
+            Vector((fm2_lx, fm2_ly, z_m2)),
             Vector((ft_lx, ft_ly, z_hem)),
         ),
         (
-            "SkirtHip_Front_R",
+            "Skirt_Front_R_0",
+            "Skirt_Front_R_1",
+            "Skirt_Front_R_2",
             "front_skirt",
             leg_r.name,
             Vector((fh_rx, fh_ry, z_root)),
+            Vector((fm1_rx, fm1_ry, z_m1)),
+            Vector((fm2_rx, fm2_ry, z_m2)),
             Vector((ft_rx, ft_ry, z_hem)),
         ),
         (
-            "SkirtHip_Side_L",
+            "Skirt_Side_L_0",
+            "Skirt_Side_L_1",
+            "Skirt_Side_L_2",
             "side_skirt",
             leg_l.name,
             Vector((sh_lx, sh_ly, z_root)),
+            Vector((sm1_lx, sm1_ly, z_m1)),
+            Vector((sm2_lx, sm2_ly, z_m2)),
             Vector((st_lx, st_ly, z_hem)),
         ),
         (
-            "SkirtHip_Side_R",
+            "Skirt_Side_R_0",
+            "Skirt_Side_R_1",
+            "Skirt_Side_R_2",
             "side_skirt",
             leg_r.name,
             Vector((sh_rx, sh_ry, z_root)),
+            Vector((sm1_rx, sm1_ry, z_m1)),
+            Vector((sm2_rx, sm2_ry, z_m2)),
             Vector((st_rx, st_ry, z_hem)),
         ),
         (
-            "SkirtHip_Back_L",
+            "Skirt_Back_L_0",
+            "Skirt_Back_L_1",
+            "Skirt_Back_L_2",
             "skirt",
             pelvis_name,
             Vector((bh_lx, bh_ly, z_root)),
+            Vector((bm1_lx, bm1_ly, z_m1)),
+            Vector((bm2_lx, bm2_ly, z_m2)),
             Vector((bt_lx, bt_ly, z_hem)),
         ),
         (
-            "SkirtHip_Back_R",
+            "Skirt_Back_R_0",
+            "Skirt_Back_R_1",
+            "Skirt_Back_R_2",
             "skirt",
             pelvis_name,
             Vector((bh_rx, bh_ry, z_root)),
+            Vector((bm1_rx, bm1_ry, z_m1)),
+            Vector((bm2_rx, bm2_ry, z_m2)),
             Vector((bt_rx, bt_ry, z_hem)),
         ),
     ]
 
     ring_angles = []
-    for bname, _, _, head_co, _ in new_specs:
+    for b0_name, _, _, _, _, head_co, _, _, _ in new_specs:
         d = Vector((head_co.x - cx, head_co.y - cy))
         ang = math.atan2(d.dot(left_2d), d.dot(fwd_2d))
-        ring_angles.append((ang, bname))
+        ring_angles.append((ang, b0_name))
     ring_angles.sort(key=lambda x: x[0])
 
-    # 关键：过渡带严格落在 z_root 下方 [z_root - 0.045, z_root]，保证枢轴上方顶点不随裙骨倒折进大腿沟
     old_set = set(old_skirt_bones)
     arm_inv = armature_obj.matrix_world.inverted()
     z_waist_lock = z_root
-    z_skirt_full = z_root - 0.045
+    z_skirt_full = z_root - 0.040
     n_ring = len(ring_angles)
 
     for obj in bound_meshes:
@@ -199,10 +240,23 @@ def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
         parent_vg = obj.vertex_groups.get(pelvis_name) or obj.vertex_groups.new(
             name=pelvis_name
         )
-        ring_vgs = {
-            bname: (obj.vertex_groups.get(bname) or obj.vertex_groups.new(name=bname))
-            for _, bname in ring_angles
+
+        b0_vgs = {
+            b0: (obj.vertex_groups.get(b0) or obj.vertex_groups.new(name=b0))
+            for b0, _, _, _, _, _, _, _, _ in new_specs
         }
+        b1_vgs = {
+            b1: (obj.vertex_groups.get(b1) or obj.vertex_groups.new(name=b1))
+            for _, b1, _, _, _, _, _, _, _ in new_specs
+        }
+        b2_vgs = {
+            b2: (obj.vertex_groups.get(b2) or obj.vertex_groups.new(name=b2))
+            for _, _, b2, _, _, _, _, _, _ in new_specs
+        }
+
+        spec_map1 = {b0: b1 for b0, b1, _, _, _, _, _, _, _ in new_specs}
+        spec_map2 = {b0: b2 for b0, _, b2, _, _, _, _, _, _ in new_specs}
+
         to_arm = arm_inv @ obj.matrix_world
 
         for v in obj.data.vertices:
@@ -239,13 +293,38 @@ def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
                         next_i = k
                         prev_i = (k - 1) % n_ring
                         break
-                a_p, b_p = ring_angles[prev_i]
-                a_n, b_n = ring_angles[next_i]
+                a_p, b0_p = ring_angles[prev_i]
+                a_n, b0_n = ring_angles[next_i]
+                b1_p = spec_map1[b0_p]
+                b1_n = spec_map1[b0_n]
+                b2_p = spec_map2[b0_p]
+                b2_n = spec_map2[b0_n]
+
                 dp = (ang_v - a_p) % (2.0 * math.pi)
                 dn = (a_n - ang_v) % (2.0 * math.pi)
                 denom = max(1e-5, dp + dn)
-                ring_vgs[b_p].add([v.index], w_sk * (dn / denom), "ADD")
-                ring_vgs[b_n].add([v.index], w_sk * (dp / denom), "ADD")
+                r_p = dn / denom
+                r_n = dp / denom
+
+                if p.z >= z_m1:
+                    wb0, wb1, wb2 = 1.0, 0.0, 0.0
+                elif p.z >= z_m2:
+                    frac = (z_m1 - p.z) / max(1e-5, z_m1 - z_m2)
+                    wb0, wb1, wb2 = 1.0 - 0.70 * frac, 0.70 * frac, 0.0
+                else:
+                    frac = (z_m2 - p.z) / max(1e-5, z_m2 - z_hem)
+                    wb0, wb1, wb2 = (
+                        0.30 * (1.0 - frac),
+                        0.70 * (1.0 - frac) + 0.30 * frac,
+                        0.70 * frac,
+                    )
+
+                b0_vgs[b0_p].add([v.index], w_sk * r_p * wb0, "ADD")
+                b0_vgs[b0_n].add([v.index], w_sk * r_n * wb0, "ADD")
+                b1_vgs[b1_p].add([v.index], w_sk * r_p * wb1, "ADD")
+                b1_vgs[b1_n].add([v.index], w_sk * r_n * wb1, "ADD")
+                b2_vgs[b2_p].add([v.index], w_sk * r_p * wb2, "ADD")
+                b2_vgs[b2_n].add([v.index], w_sk * r_n * wb2, "ADD")
 
         for vg in old_vgs:
             obj.vertex_groups.remove(vg)
@@ -272,20 +351,51 @@ def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
                     ch_b.parent = p
                 eb.remove(eb[bn])
 
-        for idx_s, (bname, part, p_bone_name, head_co, tail_co) in enumerate(new_specs):
-            nb = eb.new(bname)
-            nb.head = head_co
-            nb.tail = tail_co
-            nb.parent = eb.get(p_bone_name)
-            nb.use_connect = False
-            nb.use_deform = True
+        for idx_s, (
+            b0_name,
+            b1_name,
+            b2_name,
+            part,
+            p_bone_name,
+            p0,
+            p1,
+            p2,
+            p3,
+        ) in enumerate(new_specs):
+            p_eb = eb.get(p_bone_name)
+
+            nb0 = eb.new(b0_name)
+            nb0.head = p0
+            nb0.tail = p1
+            nb0.parent = p_eb
+            nb0.use_connect = False
+            nb0.use_deform = True
+
+            nb1 = eb.new(b1_name)
+            nb1.head = p1
+            nb1.tail = p2
+            nb1.parent = nb0
+            nb1.use_connect = True
+            nb1.use_deform = True
+
+            nb2 = eb.new(b2_name)
+            nb2.head = p2
+            nb2.tail = p3
+            nb2.parent = nb1
+            nb2.use_connect = True
+            nb2.use_deform = True
+
             created_chains.append(
                 {
                     "idx": 900 + idx_s,
                     "part": part,
                     "is_hip_skirt": True,
                     "parent_bone": p_bone_name,
-                    "joints": [{"bone": bname, "hit_radius": 0.022, "sp_norm": 0.35}],
+                    "joints": [
+                        {"bone": b0_name, "hit_radius": 0.022, "sp_norm": 0.35},
+                        {"bone": b1_name, "hit_radius": 0.026, "sp_norm": 0.35},
+                        {"bone": b2_name, "hit_radius": 0.028, "sp_norm": 0.35},
+                    ],
                 }
             )
     finally:
@@ -306,14 +416,13 @@ def rebuild_skirt_rig_to_hip_roots(armature_obj, pre_chains, bound_meshes):
             out_chains.append(ch)
 
     print(
-        f"   🦴 [裙骨重塑至大腿驱动] {len(skirt_indices)} 条 -> 6 根对称斜张直骨"
-        f"（枢轴 z={z_root:.3f}->下摆 z={z_hem:.3f}, 根径={r_root_front:.3f}->{r_front:.3f}, 过渡带<z_root）"
+        f"   🦴 [100% 原始裙长重塑] 6 条【3 段式柔性布料链（3 节变形骨 + 1 AuxTip = 4 节点）】"
+        f"（枢轴 z={z_root:.3f}->中段 z={z_m1:.3f}->下段 z={z_m2:.3f}->下摆 z={z_hem:.3f}）"
     )
     return out_chains
 
 
 def ensure_spring_tip_bones(armature_obj, resolved_chains):
-    """为缺少子骨的弹簧链末节补全 AuxTip 子骨（用于提供 VRM 1.0 末段 tail）。"""
     bones = armature_obj.data.bones
     need_tip_bases = []
     seen = set()
@@ -352,7 +461,9 @@ def ensure_spring_tip_bones(armature_obj, resolved_chains):
             if not base_eb:
                 continue
 
-            is_hip_skirt = base_name.startswith("SkirtHip_")
+            is_hip_skirt = base_name.startswith("Skirt_") or base_name.startswith(
+                "SkirtHip_"
+            )
             parent_vec = (
                 (base_eb.head - base_eb.parent.head)
                 if base_eb.parent is not None
@@ -371,11 +482,10 @@ def ensure_spring_tip_bones(armature_obj, resolved_chains):
                 else:
                     dir_u = p_dir
                     tip_len = max(0.035, min(0.065, parent_vec.length))
-                tip_head = base_eb.head + dir_u * tip_len
+                tip_head = base_eb.tail.copy()
             elif tail_vec.length >= 0.005:
                 dir_u = tail_vec.normalized()
-                tip_len = max(0.035, min(0.065, tail_vec.length))
-                tip_head = base_eb.head + dir_u * tip_len
+                tip_head = base_eb.tail.copy()
             else:
                 continue
 
@@ -391,7 +501,7 @@ def ensure_spring_tip_bones(armature_obj, resolved_chains):
             tip_eb.head = tip_head
             tip_eb.tail = tip_tail
             tip_eb.parent = base_eb
-            tip_eb.use_connect = False
+            tip_eb.use_connect = True
             tip_eb.use_deform = False
             tip_map[base_name] = cand
     finally:
@@ -456,7 +566,6 @@ def _measure_upper_thigh_bulge_sphere(
 
 
 def build_vrm1_body_colliders(armature_obj, bound_meshes):
-    """基于 VRM 骨架 + 网格截面几何中心拟合身体/四肢碰撞体。"""
     bones = armature_obj.data.bones
     arm_mat = armature_obj.matrix_world
     arm_scale = arm_mat.to_scale()

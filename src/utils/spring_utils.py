@@ -220,6 +220,9 @@ def is_excluded_from_spring(bone_name: str) -> bool:
             "鬓",
             "鬢",
             "毛",
+            "吊带",
+            "strap",
+            "胸针",
             "tail",
             "wing",
         )
@@ -238,6 +241,21 @@ def classify_spring_part(name: str) -> str:
     if is_bust_bone_name(name):
         return "bust"
     low = name.lower()
+    if any(
+        k in low
+        for k in (
+            "吊带",
+            "strap",
+            "胸针",
+            "brooch",
+            "徽章",
+            "badge",
+            "项链",
+            "necklace",
+            "挂件",
+        )
+    ):
+        return "strap_accessory"
     if any(k in low for k in ("袖", "sleeve", "sode", "cuff")):
         return "sleeve"
     if any(
@@ -330,7 +348,7 @@ def detect_model_forward_axis(bones):
 
 def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
     base = classify_spring_part(chain_bones[0].name)
-    if base in ("bust", "sleeve"):
+    if base in ("bust", "sleeve", "strap_accessory"):
         return base
 
     names_low = " ".join(b.name.lower() for b in chain_bones)
@@ -491,6 +509,46 @@ def _percentile(values, q):
     return s[idx]
 
 
+def measure_bone_mesh_sphere(
+    armature_obj,
+    bone_name,
+    bound_meshes,
+    extra_bone_names=(),
+    default_offset=(0.0, 0.0, 0.08),
+    percentile=0.85,
+    default_radius=0.085,
+    min_radius=0.065,
+    max_radius=0.110,
+):
+    """测量骨骼网格顶点球体。对 Head 骨骼强制 X 轴对齐 Head.head_local.x，解决非对称网格导致的侧向偏心！"""
+    bone = armature_obj.data.bones.get(bone_name)
+    if not bone:
+        return None
+
+    pts = _collect_bone_armature_verts(
+        armature_obj, (bone_name, *extra_bone_names), bound_meshes
+    )
+    if len(pts) >= 12:
+        # X 轴强制锁定在骨骼中心线 (x = bone.head_local.x)，彻底杜绝非对称网格导致的侧向偏心！
+        x_sym = bone.head_local.x
+        ys = [p.y for p in pts]
+        zs = [p.z for p in pts]
+        c_y = 0.5 * (min(ys) + max(ys))
+        c_z = 0.5 * (min(zs) + max(zs))
+        center = Vector((x_sym, c_y, c_z))
+
+        dists = [
+            (p - center).length for p in pts if (p - center).length <= max_radius * 1.5
+        ]
+        r_skin = _percentile(dists, percentile) if len(dists) >= 8 else default_radius
+        radius = max(min_radius, min(max_radius, r_skin))
+        return center, float(radius)
+
+    center = bone.head_local + Vector(default_offset)
+    center.x = bone.head_local.x
+    return center, float(default_radius)
+
+
 def measure_bone_mesh_capsule(
     armature_obj,
     bone_name,
@@ -503,7 +561,6 @@ def measure_bone_mesh_capsule(
     min_radius=0.025,
     max_radius=0.14,
 ):
-    """直接基于该骨骼蒙皮权重的网格顶点，在 Armature 空间拟合胶囊端点与皮肤表面半径。"""
     bones = armature_obj.data.bones
     bone = bones.get(bone_name)
     if not bone:
@@ -544,50 +601,121 @@ def measure_bone_mesh_capsule(
     return p_a, p_b, float(radius)
 
 
-def measure_bone_mesh_sphere(
+def _orthonormal_perp_basis(axis_u: Vector):
+    ref = Vector((1.0, 0.0, 0.0)) if abs(axis_u.x) < 0.85 else Vector((0.0, 1.0, 0.0))
+    v1 = axis_u.cross(ref).normalized()
+    v2 = axis_u.cross(v1).normalized()
+    return v1, v2
+
+
+def measure_bone_mesh_capsule_centered(
     armature_obj,
     bone_name,
+    child_cands,
     bound_meshes,
-    extra_bone_names=(),
-    default_offset=(0.0, 0.0, 0.0),
-    percentile=0.85,
-    default_radius=0.075,
-    min_radius=0.035,
-    max_radius=0.14,
+    t_start=0.0,
+    t_end=1.0,
+    rad_t_start=0.15,
+    rad_t_end=0.90,
+    percentile=0.84,
+    default_radius=0.048,
+    min_radius=0.032,
+    max_radius=0.12,
 ):
-    """直接基于该骨骼蒙皮权重的网格顶点，在 Armature 空间拟合球心与皮肤半径。"""
-    bone = armature_obj.data.bones.get(bone_name)
+    bones = armature_obj.data.bones
+    bone = bones.get(bone_name)
     if not bone:
         return None
 
-    pts = _collect_bone_armature_verts(
-        armature_obj, (bone_name, *extra_bone_names), bound_meshes
-    )
-    if len(pts) >= 12:
-        center = sum(pts, Vector((0.0, 0.0, 0.0))) / len(pts)
-        dists = [
-            (p - center).length for p in pts if (p - center).length <= max_radius * 1.5
-        ]
-        r_skin = _percentile(dists, percentile) if len(dists) >= 8 else default_radius
-        radius = max(min_radius, min(max_radius, r_skin))
-        return center, float(radius)
+    ch_b = next((bones[c] for c in child_cands if c in bones), None)
+    if not ch_b and bone.children:
+        ch_b = bone.children[0]
 
-    center = bone.head_local + Vector(default_offset)
-    return center, float(default_radius)
+    p_a_raw = bone.head_local.copy()
+    p_b_raw = ch_b.head_local.copy() if ch_b else bone.tail_local.copy()
+    axis = p_b_raw - p_a_raw
+    seg_len = axis.length
+    if seg_len < 0.02:
+        return None
+    axis_u = axis / seg_len
+    v1, v2 = _orthonormal_perp_basis(axis_u)
+
+    pts = _collect_bone_armature_verts(armature_obj, (bone_name,), bound_meshes)
+    if len(pts) < 12:
+        return (
+            p_a_raw.lerp(p_b_raw, t_start),
+            p_a_raw.lerp(p_b_raw, t_end),
+            float(default_radius),
+        )
+
+    def _band_bbox_center(t_lo, t_hi, fallback_t):
+        u_vals = []
+        w_vals = []
+        for p in pts:
+            d = p - p_a_raw
+            t_p = d.dot(axis_u) / seg_len
+            if t_lo <= t_p <= t_hi:
+                u_vals.append(d.dot(v1))
+                w_vals.append(d.dot(v2))
+        if len(u_vals) < 6:
+            return p_a_raw.lerp(p_b_raw, fallback_t)
+        c_u = 0.5 * (min(u_vals) + max(u_vals))
+        c_w = 0.5 * (min(w_vals) + max(w_vals))
+        return p_a_raw + axis_u * (fallback_t * seg_len) + v1 * c_u + v2 * c_w
+
+    c_lo_t = max(0.05, min(0.45, rad_t_start))
+    c_hi_t = max(c_lo_t + 0.15, min(0.95, rad_t_end))
+    c_top = _band_bbox_center(max(0.0, c_lo_t - 0.10), min(1.0, c_lo_t + 0.15), c_lo_t)
+    c_bot = _band_bbox_center(max(0.0, c_hi_t - 0.15), min(1.0, c_hi_t + 0.10), c_hi_t)
+
+    c_axis = c_bot - c_top
+    if c_axis.length < 0.02:
+        c_top = p_a_raw
+        c_bot = p_b_raw
+        c_axis = c_bot - c_top
+    c_len = c_axis.length
+    c_u = c_axis / c_len
+
+    t_top_on_bone = (c_top - p_a_raw).dot(axis_u) / seg_len
+    t_bot_on_bone = (c_bot - p_a_raw).dot(axis_u) / seg_len
+    span = max(0.05, t_bot_on_bone - t_top_on_bone)
+
+    def _eval_center_at(t_bone):
+        alpha = (t_bone - t_top_on_bone) / span
+        return c_top.lerp(c_bot, alpha)
+
+    p_a = _eval_center_at(t_start)
+    p_b = _eval_center_at(t_end)
+
+    perp_dists = []
+    for p in pts:
+        t_p = (p - p_a_raw).dot(axis_u) / seg_len
+        if rad_t_start <= t_p <= rad_t_end:
+            proj = _eval_center_at(t_p)
+            d = (p - proj).length
+            if 0.008 <= d <= max_radius * 1.4:
+                perp_dists.append(d)
+
+    if len(perp_dists) >= 8:
+        r_skin = _percentile(perp_dists, percentile)
+        radius = max(min_radius, min(max_radius, r_skin))
+    else:
+        radius = default_radius
+
+    return p_a, p_b, float(radius)
 
 
 def extract_mmd_joint_hints(rb_obj, joint_obj, part="other"):
-    """只提取 VRM 1.0 合理量级的 hitRadius 与软硬微调权重（不再放大裙球防止静止穿插）。"""
     if part in ("front_skirt", "side_skirt", "skirt"):
-        hit_radius = 0.012
+        hit_radius = 0.022
     elif part == "sleeve":
-        hit_radius = 0.014
+        hit_radius = 0.015
     elif part in ("bangs", "hair"):
-        hit_radius = 0.012
+        hit_radius = 0.003
     elif part == "bust":
         hit_radius = 0.008
     else:
-        hit_radius = 0.012
+        hit_radius = 0.015
 
     mmd_sp = 0.0
     if joint_obj is not None:
@@ -621,7 +749,6 @@ def collect_linear_chains(roots, physics_bones):
                 current_chain.append(tip_children[0])
             elif len(b.children) == 1 and b.children[0].name not in physics_bones:
                 current_chain.append(b.children[0])
-            # 允许单骨链保留，后续由 ensure_spring_tip_bones 自动补 AuxTip 构成有效 VRM 1.0 骨段
             if len(current_chain) >= 1:
                 chains.append(current_chain)
 
@@ -752,109 +879,3 @@ def probe_bone_collider_basis(col, armature_obj, bone_name, is_capsule, cache):
 
     cache[key] = (o0, basis_inv)
     return o0, basis_inv
-
-
-def _orthonormal_perp_basis(axis_u: Vector):
-    ref = Vector((1.0, 0.0, 0.0)) if abs(axis_u.x) < 0.85 else Vector((0.0, 1.0, 0.0))
-    v1 = axis_u.cross(ref).normalized()
-    v2 = axis_u.cross(v1).normalized()
-    return v1, v2
-
-
-def measure_bone_mesh_capsule_centered(
-    armature_obj,
-    bone_name,
-    child_cands,
-    bound_meshes,
-    t_start=0.0,
-    t_end=1.0,
-    rad_t_start=0.15,
-    rad_t_end=0.90,
-    percentile=0.84,
-    default_radius=0.048,
-    min_radius=0.032,
-    max_radius=0.12,
-):
-    """按骨骼对应权重顶点的截面包围盒中心拟合真正的几何中心轴线与半径，避免骨骼偏心导致胶囊半边悬空半边穿肉。"""
-    bones = armature_obj.data.bones
-    bone = bones.get(bone_name)
-    if not bone:
-        return None
-
-    ch_b = next((bones[c] for c in child_cands if c in bones), None)
-    if not ch_b and bone.children:
-        ch_b = bone.children[0]
-
-    p_a_raw = bone.head_local.copy()
-    p_b_raw = ch_b.head_local.copy() if ch_b else bone.tail_local.copy()
-    axis = p_b_raw - p_a_raw
-    seg_len = axis.length
-    if seg_len < 0.02:
-        return None
-    axis_u = axis / seg_len
-    v1, v2 = _orthonormal_perp_basis(axis_u)
-
-    pts = _collect_bone_armature_verts(armature_obj, (bone_name,), bound_meshes)
-    if len(pts) < 12:
-        return (
-            p_a_raw.lerp(p_b_raw, t_start),
-            p_a_raw.lerp(p_b_raw, t_end),
-            float(default_radius),
-        )
-
-    def _band_bbox_center(t_lo, t_hi, fallback_t):
-        u_vals = []
-        w_vals = []
-        for p in pts:
-            d = p - p_a_raw
-            t_p = d.dot(axis_u) / seg_len
-            if t_lo <= t_p <= t_hi:
-                u_vals.append(d.dot(v1))
-                w_vals.append(d.dot(v2))
-        if len(u_vals) < 6:
-            return p_a_raw.lerp(p_b_raw, fallback_t)
-        c_u = 0.5 * (min(u_vals) + max(u_vals))
-        c_w = 0.5 * (min(w_vals) + max(w_vals))
-        return p_a_raw + axis_u * (fallback_t * seg_len) + v1 * c_u + v2 * c_w
-
-    c_lo_t = max(0.05, min(0.45, rad_t_start))
-    c_hi_t = max(c_lo_t + 0.15, min(0.95, rad_t_end))
-    c_top = _band_bbox_center(max(0.0, c_lo_t - 0.10), min(1.0, c_lo_t + 0.15), c_lo_t)
-    c_bot = _band_bbox_center(max(0.0, c_hi_t - 0.15), min(1.0, c_hi_t + 0.10), c_hi_t)
-
-    c_axis = c_bot - c_top
-    if c_axis.length < 0.02:
-        c_top = p_a_raw
-        c_bot = p_b_raw
-        c_axis = c_bot - c_top
-    c_len = c_axis.length
-    c_u = c_axis / c_len
-
-    # 按中心线投影反推回 [t_start, t_end] 端点
-    t_top_on_bone = (c_top - p_a_raw).dot(axis_u) / seg_len
-    t_bot_on_bone = (c_bot - p_a_raw).dot(axis_u) / seg_len
-    span = max(0.05, t_bot_on_bone - t_top_on_bone)
-
-    def _eval_center_at(t_bone):
-        alpha = (t_bone - t_top_on_bone) / span
-        return c_top.lerp(c_bot, alpha)
-
-    p_a = _eval_center_at(t_start)
-    p_b = _eval_center_at(t_end)
-
-    perp_dists = []
-    for p in pts:
-        t_p = (p - p_a_raw).dot(axis_u) / seg_len
-        if rad_t_start <= t_p <= rad_t_end:
-            proj = _eval_center_at(t_p)
-            d = (p - proj).length
-            if 0.008 <= d <= max_radius * 1.4:
-                perp_dists.append(d)
-
-    if len(perp_dists) >= 8:
-        r_skin = _percentile(perp_dists, percentile)
-        radius = max(min_radius, min(max_radius, r_skin))
-    else:
-        radius = default_radius
-
-    return p_a, p_b, float(radius)
