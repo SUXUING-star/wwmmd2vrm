@@ -198,9 +198,28 @@ def is_excluded_from_spring(bone_name: str) -> bool:
             "headband",
             "armlet",
             "hair",
+            "bangs",
+            "ahoge",
+            "twintail",
+            "ponytail",
+            "braid",
+            "sideburn",
             "髪",
             "髮",
             "发",
+            "アホ毛",
+            "もみあげ",
+            "ツイン",
+            "ポニ",
+            "刘海",
+            "劉海",
+            "马尾",
+            "馬尾",
+            "辫",
+            "辮",
+            "鬓",
+            "鬢",
+            "毛",
             "tail",
             "wing",
         )
@@ -602,10 +621,8 @@ def collect_linear_chains(roots, physics_bones):
                 current_chain.append(tip_children[0])
             elif len(b.children) == 1 and b.children[0].name not in physics_bones:
                 current_chain.append(b.children[0])
-            if len(current_chain) >= 2 or (
-                len(current_chain) == 1
-                and classify_spring_part(current_chain[0].name) == "bust"
-            ):
+            # 允许单骨链保留，后续由 ensure_spring_tip_bones 自动补 AuxTip 构成有效 VRM 1.0 骨段
+            if len(current_chain) >= 1:
                 chains.append(current_chain)
 
     for r in roots:

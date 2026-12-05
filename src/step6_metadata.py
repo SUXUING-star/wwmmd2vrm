@@ -383,17 +383,115 @@ def inspect_exported_vrm(vrm_path):
         f"   😊 [VRM 导出表情验证] 全部已注册预设({len(bound_summary)}个): {bound_summary}"
     )
     anim_cnt = len(gltf.get("animations", []))
+    nodes = gltf.get("nodes", [])
     sb_ext = gltf.get("extensions", {}).get("VRMC_springBone", {})
     sb_springs = sb_ext.get("springs", [])
+    sb_cols = sb_ext.get("colliders", [])
+    sb_cgs = sb_ext.get("colliderGroups", [])
     sb_joints = sum(len(s.get("joints", [])) for s in sb_springs)
-    sample_j = next((s["joints"][0] for s in sb_springs if s.get("joints")), {})
-    print(
-        f"   🔍 [VRM 导出动作与弹簧骨验证] animations={anim_cnt} | "
-        f"springs={len(sb_springs)}, joints={sb_joints}, "
-        f"colliders={len(sb_ext.get('colliders', []))}, colliderGroups={len(sb_ext.get('colliderGroups', []))} | "
-        f"示例={{stiffness={sample_j.get('stiffness')}, dragForce={sample_j.get('dragForce')}, "
-        f"gravityPower={sample_j.get('gravityPower')}, gravityDir={sample_j.get('gravityDir')}, hitRadius={sample_j.get('hitRadius')}}}"
-    )
+    no_cg_springs = sum(1 for s in sb_springs if not s.get("colliderGroups"))
+
+    leg_col_summary = []
+    for c in sb_cols:
+        n_idx = c.get("node")
+        n_name = (
+            nodes[n_idx].get("name", str(n_idx))
+            if isinstance(n_idx, int) and n_idx < len(nodes)
+            else "?"
+        )
+        if "Leg" in n_name:
+            sh = c.get("shape", {})
+            if "capsule" in sh:
+                cap = sh["capsule"]
+                off = [round(x, 3) for x in cap.get("offset", [])]
+                tail = [round(x, 3) for x in cap.get("tail", [])]
+                leg_col_summary.append(
+                    f"{n_name}(cap r={cap.get('radius', 0):.3f}, off={off}, tail={tail})"
+                )
+            elif "sphere" in sh:
+                sph = sh["sphere"]
+                off = [round(x, 3) for x in sph.get("offset", [])]
+                leg_col_summary.append(
+                    f"{n_name}(sph r={sph.get('radius', 0):.3f}, off={off})"
+                )
+    cgs_list = sb_ext.get("colliderGroups", [])
+
+    def _cg_desc(cg_idx):
+        if not (0 <= cg_idx < len(cgs_list)):
+            return f"bad_cg({cg_idx})"
+        out = []
+        for ci in cgs_list[cg_idx].get("colliders", []):
+            if 0 <= ci < len(sb_cols):
+                ni = sb_cols[ci].get("node")
+                nm = (
+                    nodes[ni].get("name", str(ni))
+                    if isinstance(ni, int) and ni < len(nodes)
+                    else "?"
+                )
+                sh = sb_cols[ci].get("shape", {})
+                r_v = sh.get("capsule", sh.get("sphere", {})).get("radius", 0)
+                out.append(f"{nm}({r_v:.3f})")
+        return "+".join(out) or "EMPTY_CG"
+
+    skirt_lines = []
+    for s in sb_springs:
+        sname = s.get("name", "")
+        if any(
+            k in sname.lower()
+            for k in ("skirt", "裙", "cloth", "dress", "front", "side")
+        ):
+            c_idx = s.get("center")
+            c_name = (
+                nodes[c_idx].get("name", str(c_idx))
+                if isinstance(c_idx, int) and c_idx < len(nodes)
+                else "None"
+            )
+            js = s.get("joints", [])
+            ks = [round(j.get("stiffness", 0), 2) for j in js[:-1]]
+            cgs = [
+                _cg_desc(g) for g in s.get("colliderGroups", []) if "Leg" in _cg_desc(g)
+            ]
+            skirt_lines.append(
+                f"{sname}(c={c_name}, j={len(js)}, k={ks}, legs=[{','.join(cgs)}])"
+            )
+
+    print(f"   👗 [全部裙链导出校验({len(skirt_lines)}条)]:")
+    for ln in skirt_lines[:10]:
+        print(f"      - {ln}")
+    hair_lines = []
+    for s in sb_springs:
+        sname = s.get("name", "")
+        if any(k in sname.lower() for k in ("skirt", "裙")):
+            continue
+        c_idx = s.get("center")
+        c_name = (
+            nodes[c_idx].get("name", str(c_idx))
+            if isinstance(c_idx, int) and c_idx < len(nodes)
+            else "None"
+        )
+        js = s.get("joints", [])
+        ks = [round(j.get("stiffness", 0), 3) for j in js[:-1]]
+        ds = [round(j.get("dragForce", 0), 2) for j in js[:-1]]
+        gs = [round(j.get("gravityPower", 0), 3) for j in js[:-1]]
+        # 计算 GLB 里每段真实局部长度
+        lens = []
+        for idx_j in range(1, len(js)):
+            ni = js[idx_j].get("node")
+            t_vec = (
+                nodes[ni].get("translation", [0, 0, 0])
+                if isinstance(ni, int) and ni < len(nodes)
+                else [0, 0, 0]
+            )
+            lens.append(
+                round((t_vec[0] ** 2 + t_vec[1] ** 2 + t_vec[2] ** 2) ** 0.5, 3)
+            )
+        hair_lines.append(
+            f"{sname}(c={c_name}, j={len(js)}, len={lens}, k={ks}, d={ds}, g={gs}, cgs={len(s.get('colliderGroups', []))})"
+        )
+
+    print(f"   💇 [头发/其他链导出体检({len(hair_lines)}条)]:")
+    for ln in hair_lines[:10]:
+        print(f"      - {ln}")
 
 
 def run(config):

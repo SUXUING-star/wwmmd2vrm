@@ -434,9 +434,11 @@ def build_vrm1_spring_bones(
         elif hasattr(sp, "name"):
             sp.name = sp_name
 
+        # 写入 springs[]
         root_bone_obj = bones[v_joints[0]["bone"]]
         valid_center = ""
-        if cat != "bust":
+        # 头发、刘海、胸部绝不绑定 Hips 作为 center（保留完整的转头/晃动惯性）
+        if cat not in ("bust", "hair", "bangs"):
             for cand_c in ("Hips", "Pelvis", "Root"):
                 if cand_c in bones and (
                     root_bone_obj == bones[cand_c]
