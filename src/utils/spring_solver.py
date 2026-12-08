@@ -1,89 +1,118 @@
-# --- utils/spring_solver.py ---
-
 import math
 
-# 运动学压测摆幅硬阈值表（摆角上限、收敛时间上限、刚度阻尼边界）
-STRESS_TEST_LIMITS = {
-    "hair": {
-        "max_deflect": 28.0,  # 长发跑动最大甩飞角 <= 28°（小幅精致飘动）
-        "max_settle": 0.40,
-        "k_min": 0.50,
-        "k_max": 2.20,
-        "d_min": 0.32,
-        "d_max": 0.65,
-        "gravity": 0.015,
+# 【锚点主导 + 窄幅运动学微调】VRM 1.0 标准柔顺配置表
+MOTION_TARGETS = {
+    "bust": {
+        "k_base": 1.4,
+        "k_flex": 0.10,
+        "d_base": 0.58,
+        "d_flex": 0.04,
+        "g_range": (0.001, 0.005),
+        "taper_k": 0.92,
+        "taper_d": 1.02,
+        "overshoot": (0.02, 0.06),
+        "settle_time": (0.08, 0.16),
+        "max_walk_deg": 3.5,
+        "max_sway_deg": 4.5,
+        "sag_deg": 0.4,
     },
     "bangs": {
-        "max_deflect": 15.0,  # 刘海跑动最大甩飞角 <= 15°（紧贴额头不遮脸）
-        "max_settle": 0.25,
-        "k_min": 0.80,
-        "k_max": 3.00,
-        "d_min": 0.38,
-        "d_max": 0.70,
-        "gravity": 0.005,
-    },
-    "strap_accessory": {
-        "max_deflect": 8.0,  # 吊带/胸针/饰品跑动甩飞角 <= 8°（牢牢贴服不乱甩）
-        "max_settle": 0.15,
-        "k_min": 1.50,
-        "k_max": 4.00,
-        "d_min": 0.45,
-        "d_max": 0.75,
-        "gravity": 0.000,
-    },
-    "bust": {
-        "max_deflect": 5.0,  # 胸部跑动甩飞角 <= 5°（坚挺微弹，零大幅甩晃）
-        "max_settle": 0.15,
-        "k_min": 2.00,
-        "k_max": 4.50,
-        "d_min": 0.48,
-        "d_max": 0.75,
-        "gravity": 0.000,
+        "k_base": 1.6,
+        "k_flex": 0.12,
+        "d_base": 0.52,
+        "d_flex": 0.04,
+        "g_range": (0.01, 0.04),
+        "taper_k": 0.86,
+        "taper_d": 1.04,
+        "overshoot": (0.05, 0.10),
+        "settle_time": (0.12, 0.22),
+        "max_walk_deg": 7.0,
+        "max_sway_deg": 8.5,
+        "sag_deg": 1.2,
     },
     "front_skirt": {
-        "max_deflect": 25.0,  # 前裙跑动掀飞角 <= 25°
-        "max_settle": 0.30,
-        "k_min": 0.60,
-        "k_max": 2.20,
-        "d_min": 0.35,
-        "d_max": 0.68,
-        "gravity": 0.060,
+        "k_base": 1.5,
+        "k_flex": 0.12,
+        "d_base": 0.52,
+        "d_flex": 0.04,
+        "g_range": (0.02, 0.08),
+        "taper_k": 0.82,
+        "taper_d": 1.06,
+        "overshoot": (0.06, 0.12),
+        "settle_time": (0.15, 0.26),
+        "max_walk_deg": 9.0,
+        "max_sway_deg": 11.0,
+        "sag_deg": 2.2,
     },
     "side_skirt": {
-        "max_deflect": 23.0,
-        "max_settle": 0.30,
-        "k_min": 0.55,
-        "k_max": 2.00,
-        "d_min": 0.35,
-        "d_max": 0.68,
-        "gravity": 0.060,
+        "k_base": 1.4,
+        "k_flex": 0.12,
+        "d_base": 0.50,
+        "d_flex": 0.04,
+        "g_range": (0.02, 0.08),
+        "taper_k": 0.80,
+        "taper_d": 1.06,
+        "overshoot": (0.07, 0.13),
+        "settle_time": (0.16, 0.28),
+        "max_walk_deg": 11.0,
+        "max_sway_deg": 13.0,
+        "sag_deg": 2.5,
     },
     "skirt": {
-        "max_deflect": 22.0,
-        "max_settle": 0.30,
-        "k_min": 0.50,
-        "k_max": 1.80,
-        "d_min": 0.32,
-        "d_max": 0.65,
-        "gravity": 0.080,
+        "k_base": 1.3,
+        "k_flex": 0.12,
+        "d_base": 0.48,
+        "d_flex": 0.04,
+        "g_range": (0.02, 0.09),
+        "taper_k": 0.78,
+        "taper_d": 1.08,
+        "overshoot": (0.08, 0.15),
+        "settle_time": (0.18, 0.30),
+        "max_walk_deg": 13.0,
+        "max_sway_deg": 15.0,
+        "sag_deg": 3.0,
     },
     "sleeve": {
-        "max_deflect": 20.0,
-        "max_settle": 0.30,
-        "k_min": 0.45,
-        "k_max": 1.80,
-        "d_min": 0.32,
-        "d_max": 0.65,
-        "gravity": 0.020,
+        "k_base": 1.4,
+        "k_flex": 0.12,
+        "d_base": 0.52,
+        "d_flex": 0.04,
+        "g_range": (0.02, 0.07),
+        "taper_k": 0.82,
+        "taper_d": 1.06,
+        "overshoot": (0.06, 0.12),
+        "settle_time": (0.16, 0.28),
+        "max_walk_deg": 10.0,
+        "max_sway_deg": 12.0,
+        "sag_deg": 2.2,
+    },
+    "hair": {
+        "k_base": 1.3,
+        "k_flex": 0.12,
+        "d_base": 0.48,
+        "d_flex": 0.04,
+        "g_range": (0.02, 0.07),
+        "taper_k": 0.78,
+        "taper_d": 1.06,
+        "overshoot": (0.08, 0.15),
+        "settle_time": (0.18, 0.32),
+        "max_walk_deg": 14.0,
+        "max_sway_deg": 16.0,
+        "sag_deg": 2.8,
     },
     "other": {
-        "max_deflect": 12.0,  # 其他饰品挂件甩飞角 <= 12°
-        "max_settle": 0.20,
-        "k_min": 0.50,
-        "k_max": 2.50,
-        "d_min": 0.35,
-        "d_max": 0.70,
-        "gravity": 0.010,
+        "k_base": 1.4,
+        "k_flex": 0.12,
+        "d_base": 0.50,
+        "d_flex": 0.04,
+        "g_range": (0.02, 0.08),
+        "taper_k": 0.80,
+        "taper_d": 1.06,
+        "overshoot": (0.07, 0.14),
+        "settle_time": (0.16, 0.30),
+        "max_walk_deg": 12.0,
+        "max_sway_deg": 14.0,
+        "sag_deg": 2.5,
     },
 }
 
@@ -162,7 +191,7 @@ def _simulate_verlet_chain(
     init_angle_rad=0.0,
     gravity_enabled=True,
 ):
-    """复现 VRMC_springBone-1.0 运行时多关节 Verlet 动力学积分。"""
+    """严格复现 VRMC_springBone-1.0 运行时多关节 Verlet 动力学积分。"""
     m = len(seg_lens)
     grav_dir = (0.0, 0.0, -1.0)
 
@@ -219,34 +248,73 @@ def _signed_angle_in_plane(vec, rest_dir, perp_dir):
     return math.atan2(_v_dot(vec, perp_dir), _v_dot(vec, rest_dir))
 
 
-def _run_kinematic_stress_test(part, seg_lens, candidate_params):
-    """对候选参数进行运动学闭环压测：
-    1. 高速冲刺/急停压测 (12 m/s^2 加速至 3 m/s) -> 测量最大甩飞角 max_deflection_deg
-    2. 3.5 Hz 步频震荡压测 -> 测量高频抖动能量 jitter_energy
-    3. 停步收敛时间 settle_time
-    """
+def _evaluate_chain_motion(part, seg_lens, params):
     rest_dir = _rest_axis_for_part(part)
     lat_dir = (1.0, 0.0, 0.0)
-    dt60 = 1.0 / 60.0
+    sag_perp = _v_norm(_v_cross(lat_dir, rest_dir))
 
-    # 1. 冲刺急停压测
-    v_sprint = 3.0
-    vecs_sprint = _simulate_verlet_chain(
+    theta_0 = math.radians(20.0)
+    dt60 = 1.0 / 60.0
+    vecs_rel = _simulate_verlet_chain(
         seg_lens,
-        candidate_params,
+        params,
         rest_dir,
         dt60,
-        steps=42,
+        steps=54,
+        root_pos_fn=lambda t: (0.0, 0.0, 0.0),
+        init_deflect_dir=lat_dir,
+        init_angle_rad=theta_0,
+        gravity_enabled=False,
+    )
+    angles60 = [_signed_angle_in_plane(v, rest_dir, lat_dir) for v in vecs_rel]
+    min_ang = min(angles60)
+    overshoot = max(0.0, -min_ang) / theta_0
+
+    thresh = 0.05 * theta_0
+    last_over = -1
+    for idx, a in enumerate(angles60):
+        if abs(a) > thresh:
+            last_over = idx
+    settle_time = (last_over + 1) * dt60 if last_over >= 0 else 0.0
+
+    dt30 = 1.0 / 30.0
+    vecs_30 = _simulate_verlet_chain(
+        seg_lens,
+        params,
+        rest_dir,
+        dt30,
+        steps=20,
+        root_pos_fn=lambda t: (0.0, 0.0, 0.0),
+        init_deflect_dir=lat_dir,
+        init_angle_rad=theta_0,
+        gravity_enabled=False,
+    )
+    angles30 = [_signed_angle_in_plane(v, rest_dir, lat_dir) for v in vecs_30]
+    sign_flips = sum(
+        1 for i in range(1, len(angles30)) if angles30[i] * angles30[i - 1] < 0.0
+    )
+    stable_30fps = max(abs(a) for a in angles30[2:]) <= 1.08 * theta_0 and not (
+        sign_flips >= len(angles30) - 3
+        and max(abs(a) for a in angles30[6:]) > 0.15 * theta_0
+    )
+
+    v_walk = 1.0
+    vecs_walk = _simulate_verlet_chain(
+        seg_lens,
+        params,
+        rest_dir,
+        dt60,
+        steps=36,
         root_pos_fn=lambda t: (
             0.0,
-            -v_sprint * min(t, 0.3) * (min(t, 0.15) / 0.15 if t < 0.15 else 1.0),
+            -v_walk * min(t, 0.6) * (min(t, 0.15) / 0.15 if t < 0.15 else 1.0),
             0.0,
         ),
         gravity_enabled=True,
     )
     vecs_rest = _simulate_verlet_chain(
         seg_lens,
-        candidate_params,
+        params,
         rest_dir,
         dt60,
         steps=30,
@@ -254,163 +322,183 @@ def _run_kinematic_stress_test(part, seg_lens, candidate_params):
         gravity_enabled=True,
     )
     rest_eq = _v_norm(vecs_rest[-1])
-    sprint_degs = [
+    walk_deg = max(
         math.degrees(math.acos(max(-1.0, min(1.0, _v_dot(_v_norm(v), rest_eq)))))
-        for v in vecs_sprint
-    ]
-    max_deflection_deg = max(sprint_degs)
+        for v in vecs_walk[-12:]
+    )
 
-    # 测急停收敛时间
-    last_motion_step = -1
-    for idx_s in range(18, len(vecs_sprint)):
-        v_diff = _v_sub(_v_norm(vecs_sprint[idx_s]), rest_eq)
-        if _v_len(v_diff) > 0.035:
-            last_motion_step = idx_s
-    settle_time = (last_motion_step - 18) * dt60 if last_motion_step >= 18 else 0.0
-
-    # 2. 3.5 Hz 高频步频震荡压测
-    freq_run = 3.5
-    amp_run = 0.22
-    vecs_shake = _simulate_verlet_chain(
+    freq_sway = 1.8
+    amp_sway = 0.45 / (2.0 * math.pi * freq_sway)
+    vecs_sway = _simulate_verlet_chain(
         seg_lens,
-        candidate_params,
+        params,
         rest_dir,
         dt60,
-        steps=48,
+        steps=54,
         root_pos_fn=lambda t: (
-            amp_run * math.sin(2.0 * math.pi * freq_run * t),
+            amp_sway * math.sin(2.0 * math.pi * freq_sway * t),
             0.0,
             0.0,
         ),
         gravity_enabled=True,
     )
-    shake_angles = [_signed_angle_in_plane(v, rest_dir, lat_dir) for v in vecs_shake]
+    sway_peak_deg = max(
+        abs(math.degrees(_signed_angle_in_plane(v, rest_dir, lat_dir)))
+        for v in vecs_sway[6:]
+    )
 
-    jitter_energy = 0.0
-    for i in range(2, len(shake_angles)):
-        w_prev = shake_angles[i - 1] - shake_angles[i - 2]
-        w_curr = shake_angles[i] - shake_angles[i - 1]
-        if w_prev * w_curr < -1e-6:
-            jitter_energy += abs(w_curr - w_prev)
+    sag_deg = abs(math.degrees(_signed_angle_in_plane(rest_eq, rest_dir, sag_perp)))
 
     return {
-        "max_deflection_deg": max_deflection_deg,
+        "overshoot": overshoot,
         "settle_time": settle_time,
-        "jitter_energy": jitter_energy,
+        "walk_deg": walk_deg,
+        "sway_deg": sway_peak_deg,
+        "sag_deg": sag_deg,
+        "stable_30fps": stable_30fps,
     }
+
+
+def _compute_chain_anchors(target, seg_lens, sp_norm):
+    """第一步：根据部位与骨段数，直接算出清晰、可预期的刚度/阻尼基准锚点。"""
+    m = len(seg_lens)
+    seg_scale = min(1.75, 1.0 + 0.13 * max(0, m - 3))
+    sp_boost = 0.96 + 0.08 * sp_norm
+
+    k_anchor = target["k_base"] * seg_scale * sp_boost
+    d_anchor = min(0.45, target["d_base"] + min(0.05, 0.01 * max(0, m - 3)))
+    g_lo, g_hi = target["g_range"]
+    g_anchor = 0.5 * (g_lo + g_hi)
+    return k_anchor, d_anchor, g_anchor
+
+
+def _build_chain_params(seg_lens, k_center, d_center, g_center, target, k_cap):
+    """围绕整链刚度/阻尼中心值，生成根硬尾柔的自然平滑梯度。"""
+    m = len(seg_lens)
+    mean_l = sum(seg_lens) / max(1, m)
+    denom = max(1, m - 1)
+    taper_k = target["taper_k"]
+    taper_d = target["taper_d"]
+    g_lo, g_hi = target["g_range"]
+
+    grad_mean = 1.0 - 0.5 * (1.0 - taper_k) if m > 1 else 1.0
+    d_grad_mean = 1.0 + 0.5 * (taper_d - 1.0) if m > 1 else 1.0
+
+    out = []
+    for i, l_i in enumerate(seg_lens):
+        t = i / denom if m > 1 else 0.0
+        grad_k = (1.0 - (1.0 - taper_k) * t) / grad_mean
+        grad_d = (1.0 + (taper_d - 1.0) * t) / d_grad_mean
+
+        len_ratio = max(0.65, min(1.35, l_i / max(1e-4, mean_l)))
+        len_mod = 0.88 + 0.12 * len_ratio
+
+        k_i = min(k_cap, max(0.30, k_center * grad_k * len_mod))
+        d_i = min(0.50, max(0.20, d_center * grad_d))
+        # 🔑 强锁定重力在 g_range (g_lo, g_hi) 内部
+        g_i = max(g_lo, min(g_hi, g_center * (0.85 + 0.15 * len_ratio)))
+        out.append((k_i, d_i, g_i))
+    return out
 
 
 _SOLVER_CACHE = {}
 
 
-def solve_chain_spring_params(part: str, seg_lens, sp_norm=0.35, k_cap=None):
-    """基于运动学闭环压测 (Kinematic Stress Test) 的摆幅硬压制优化引擎：
-    自动压测冲刺急停下的最大甩摆角度，若摆幅超过上限门槛，自动拉升刚度 k 与阻尼 d，直到甩幅严格合格！
-    """
-    seg_lens = [max(0.010, float(l)) for l in seg_lens] or [0.05]
-    part_key = part if part in STRESS_TEST_LIMITS else "other"
-
+def solve_chain_spring_params(part: str, seg_lens, sp_norm=0.35, k_cap=8.0):
+    """锚点定小区间 + 5x5 Verlet 运动学确定性微调。"""
+    seg_lens = [max(0.01, float(l)) for l in seg_lens] or [0.05]
+    part_key = part if part in MOTION_TARGETS else "other"
     cache_key = (
         part_key,
         tuple(round(l, 3) for l in seg_lens),
-        round(float(k_cap), 2) if k_cap is not None else -1.0,
+        round(float(sp_norm), 2),
     )
     if cache_key in _SOLVER_CACHE:
         return _SOLVER_CACHE[cache_key]
 
-    limits = STRESS_TEST_LIMITS[part_key]
-    m = len(seg_lens)
-    denom = max(1, m - 1)
+    tgt = MOTION_TARGETS[part_key]
+    mp_min, mp_max = tgt["overshoot"]
+    t95_min, t95_max = tgt["settle_time"]
+    mp_mid = 0.5 * (mp_min + mp_max)
+    t95_mid = 0.5 * (t95_min + t95_max)
 
-    # 1. 产生初始候选参数
-    chain_k = limits["k_min"] + 0.4 * (limits["k_max"] - limits["k_min"])
-    if part_key == "bust":
-        chain_k = 3.20
-    elif part_key == "bangs":
-        chain_k = 1.80
-    elif part_key == "strap_accessory":
-        chain_k = 2.80
+    k_anchor, d_anchor, g_anchor = _compute_chain_anchors(tgt, seg_lens, sp_norm)
+    k_flex = tgt["k_flex"]
+    d_flex = tgt["d_flex"]
 
-    base_joint_k = chain_k * max(1.0, float(m) / 2.0)
-    base_drag = limits["d_min"] + 0.3 * (limits["d_max"] - limits["d_min"])
-    base_grav = limits["gravity"]
+    k_cands = [k_anchor * (1.0 + f * k_flex) for f in (-1.0, -0.5, 0.0, 0.5, 1.0)]
+    d_cands = [
+        max(0.22, min(0.48, d_anchor + f * d_flex)) for f in (-1.0, -0.5, 0.0, 0.5, 1.0)
+    ]
 
-    candidate_params = []
-    for i, l_i in enumerate(seg_lens):
-        t = i / denom if m > 1 else 0.0
-        k_taper = 1.10 - 0.25 * t
-        d_taper = 0.95 + 0.10 * t
-        len_factor = max(0.60, min(1.40, (l_i / 0.065) ** 0.35))
-
-        calc_k = base_joint_k * len_factor * k_taper
-        calc_d = base_drag * d_taper
-        if k_cap is not None:
-            calc_k = min(float(k_cap), calc_k)
-
-        candidate_params.append(
-            (
-                max(limits["k_min"], min(limits["k_max"], calc_k)),
-                max(limits["d_min"], min(limits["d_max"], calc_d)),
-                base_grav,
-            )
-        )
-
-    # 2. 闭环运动学压测优化循环
-    best_params = candidate_params
     best_score = float("inf")
+    best_pair = (k_anchor, d_anchor)
 
-    for _ in range(18):
-        stress_res = _run_kinematic_stress_test(part_key, seg_lens, candidate_params)
-        jitter = stress_res["jitter_energy"]
-        max_def = stress_res["max_deflection_deg"]
-        settle_t = stress_res["settle_time"]
+    for k_try in k_cands:
+        for d_try in d_cands:
+            params = _build_chain_params(seg_lens, k_try, d_try, g_anchor, tgt, k_cap)
+            m = _evaluate_chain_motion(part_key, seg_lens, params)
 
-        jitter_pen = jitter * 2000.0
-        deflect_pen = (
-            max(0.0, max_def - limits["max_deflect"]) * 120.0
-        )  # 摆幅超标极高惩罚
-        settle_pen = max(0.0, settle_t - limits["max_settle"]) * 40.0
-        score = jitter_pen + deflect_pen + settle_pen
+            stab_pen = 0.0 if m["stable_30fps"] else 1000.0
+            walk_pen = max(0.0, m["walk_deg"] - tgt["max_walk_deg"]) * 2.5
+            sway_pen = max(0.0, m["sway_deg"] - tgt["max_sway_deg"]) * 3.5
+            mp_pen = (
+                max(0.0, mp_min - m["overshoot"]) * 35.0
+                + max(0.0, m["overshoot"] - mp_max) * 35.0
+                + abs(m["overshoot"] - mp_mid) * 5.0
+            )
+            t95_pen = (
+                max(0.0, t95_min - m["settle_time"]) * 20.0
+                + max(0.0, m["settle_time"] - t95_max) * 20.0
+                + abs(m["settle_time"] - t95_mid) * 3.0
+            )
+            anchor_pen = (
+                abs(k_try - k_anchor) / max(0.1, k_anchor) * 4.0
+                + abs(d_try - d_anchor) * 15.0
+            )
+            score = stab_pen + walk_pen + sway_pen + mp_pen + t95_pen + anchor_pen
 
-        if score < best_score:
-            best_score = score
-            best_params = candidate_params
+            if score < best_score:
+                best_score = score
+                best_pair = (k_try, d_try)
 
-        # 压测通过：零抖动、甩摆角度不超过门槛上限、快速收敛！
-        if score < 1e-3:
+    k_opt, d_opt = best_pair
+
+    g_lo, g_hi = tgt["g_range"]
+    g_opt = g_anchor
+    target_sag = tgt["sag_deg"]
+    dt = 1.0 / 60.0
+    rest_dir = _rest_axis_for_part(part_key)
+    lat_dir = (1.0, 0.0, 0.0)
+    sag_perp = _v_norm(_v_cross(lat_dir, rest_dir))
+
+    for _ in range(5):
+        g_mid = 0.5 * (g_lo + g_hi)
+        p_test = _build_chain_params(seg_lens, k_opt, d_opt, g_mid, tgt, k_cap)
+        vecs_eq = _simulate_verlet_chain(
+            seg_lens,
+            p_test,
+            rest_dir,
+            dt,
+            steps=30,
+            root_pos_fn=lambda t: (0.0, 0.0, 0.0),
+            gravity_enabled=True,
+        )
+        sag_now = abs(
+            math.degrees(_signed_angle_in_plane(vecs_eq[-1], rest_dir, sag_perp))
+        )
+        g_opt = g_mid
+        if abs(sag_now - target_sag) < 0.25:
             break
+        if sag_now < target_sag:
+            g_lo = g_mid
+        else:
+            g_hi = g_mid
 
-        # 压测定向引导：若甩摆角度超标 (max_def > limit)，大幅拉升 k 与 d
-        if max_def > limits["max_deflect"]:
-            candidate_params = [
-                (
-                    min(limits["k_max"], k * 1.20),
-                    min(limits["d_max"], d + 0.04),
-                    g,
-                )
-                for k, d, g in candidate_params
-            ]
-        elif jitter > 1e-4:
-            candidate_params = [
-                (
-                    max(limits["k_min"], k * 0.95),
-                    min(limits["d_max"], d + 0.04),
-                    g,
-                )
-                for k, d, g in candidate_params
-            ]
-        elif settle_t > limits["max_settle"]:
-            candidate_params = [
-                (k, min(limits["d_max"], d + 0.03), g) for k, d, g in candidate_params
-            ]
+    final_params = _build_chain_params(seg_lens, k_opt, d_opt, g_opt, tgt, k_cap)
+    final_metrics = _evaluate_chain_motion(part_key, seg_lens, final_params)
+    joint_params = list(final_params) + [final_params[-1]]
 
-    joint_params = list(best_params) + [best_params[-1]]
-    metrics = {
-        "part": part_key,
-        "segments": m,
-        "best_score": round(best_score, 2),
-    }
-
-    res = (joint_params, metrics)
+    res = (joint_params, final_metrics)
     _SOLVER_CACHE[cache_key] = res
     return res

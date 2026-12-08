@@ -156,7 +156,16 @@ def is_bust_bone_name(bone_name: str) -> bool:
     if any(k in low for k in BUST_KEYWORDS):
         return True
     if "胸" in low:
-        if low in ("胸", "胸部", "上半身", "上半身2", "上半身3"):
+        # 如果是主干上骨骼 (如 UpperChest/Spine/上半身/胸部)，不作为胸部摇晃骨
+        if low in (
+            "胸部",
+            "上半身",
+            "上半身2",
+            "上半身3",
+            "spine",
+            "chest",
+            "upperchest",
+        ):
             return False
         return True
     if re.search(r"(^|[_\.\-\s])chest[_\.\-\s]*(l|r|left|right)($|[_\.\-\s\d])", low):
