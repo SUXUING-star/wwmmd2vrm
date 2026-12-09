@@ -15,6 +15,7 @@ from utils.spring_utils import (
     get_bound_meshes,
     get_sb1,
     is_ancestor,
+    is_bust_bone_name,
     point_segment_distance,
     probe_bone_collider_basis,
     set_enum_ci,
@@ -23,6 +24,47 @@ from utils.vrm_skirt_rig import (
     build_vrm1_body_colliders,
     ensure_spring_tip_bones,
 )
+
+
+def _deduplicate_chains_by_armature_hierarchy(pre_chains, armature_obj):
+    """基于 Armature EditBones 血缘树彻底清洗嵌套子链与总父链"""
+    bones = armature_obj.data.bones
+
+    chain_roots = []
+    for ch in pre_chains:
+        if ch.get("joints"):
+            r_name = ch["joints"][0]["bone"]
+            if r_name in bones:
+                chain_roots.append((ch, r_name, bones[r_name]))
+
+    descendant_roots = set()
+    for i, (ch_a, r_a_name, b_a) in enumerate(chain_roots):
+        for j, (ch_b, r_b_name, b_b) in enumerate(chain_roots):
+            if i == j:
+                continue
+            if is_ancestor(b_a, b_b):
+                descendant_roots.add(r_a_name)
+                break
+
+    container_roots = set()
+    for i, (ch_a, r_a_name, b_a) in enumerate(chain_roots):
+        if r_a_name in descendant_roots:
+            continue
+        descendant_branch_roots = [
+            r_b_name
+            for j, (ch_b, r_b_name, b_b) in enumerate(chain_roots)
+            if i != j and is_ancestor(b_b, b_a) and r_b_name not in descendant_roots
+        ]
+        if len(descendant_branch_roots) >= 2:
+            container_roots.add(r_a_name)
+
+    clean_chains = []
+    for ch, r_name, _ in chain_roots:
+        if r_name in descendant_roots or r_name in container_roots:
+            continue
+        clean_chains.append(ch)
+
+    return clean_chains
 
 
 def build_vrm1_spring_bones(
@@ -54,7 +96,7 @@ def build_vrm1_spring_bones(
 
     bound_meshes = get_bound_meshes(armature_obj)
 
-    # 1. 整理快照链（100% 忠实保留原作者骨骼链拓扑）
+    # 1. 整理快照链
     pre_chains = []
     dropped_zero_joints = 0
     for idx, sp_spec in enumerate(snapshot_data.get("springs", [])):
@@ -84,7 +126,9 @@ def build_vrm1_spring_bones(
             }
         )
 
-    # 2. 补全末端朝向 Tip（无变形权重，不影响模型）
+    pre_chains = _deduplicate_chains_by_armature_hierarchy(pre_chains, armature_obj)
+
+    # 2. 补全末端朝向 Tip
     tip_map = ensure_spring_tip_bones(armature_obj, pre_chains)
     bones = armature_obj.data.bones
     for ch in pre_chains:
@@ -126,7 +170,6 @@ def build_vrm1_spring_bones(
 
     for sp in body_specs:
         tag = sp["tag"]
-        # 跳过重叠大球
         if sp["region"] == "thigh_bulge":
             continue
 
@@ -153,15 +196,19 @@ def build_vrm1_spring_bones(
 
     # 4. 写入 springs[]
     t_solve_start = time.perf_counter()
-    arm_mat = armature_obj.matrix_world
-
     cat_counts = {}
     created_springs = 0
     total_joints = 0
 
     for ch in valid_chains:
-        cat = ch["part"]
         v_joints = ch["joints"]
+        first_bname = v_joints[0]["bone"]
+
+        if is_bust_bone_name(first_bname):
+            cat = "bust"
+        else:
+            cat = ch.get("part") or classify_spring_part(first_bname)
+
         cat_counts[cat] = cat_counts.get(cat, 0) + 1
 
         seg_lens_chain = [
@@ -198,9 +245,6 @@ def build_vrm1_spring_bones(
         elif hasattr(sp, "name"):
             sp.name = sp_name
 
-        # ---------------------------------------------------------
-        # 强制全部设置为 None ("")！不绑定任何参考骨，完全按参数解算
-        # ---------------------------------------------------------
         if hasattr(sp, "center") and hasattr(sp.center, "bone_name"):
             sp.center.bone_name = ""
 
@@ -222,51 +266,104 @@ def build_vrm1_spring_bones(
                 j.gravity_dir = (0.0, 0.0, -1.0)
             total_joints += 1
 
-        # ---------------------------------------------------------
-        # 碰撞体关联（左右腿分离）
-        # ---------------------------------------------------------
-        target_tags = []
+        # -------------------------------------------------------------
+        # 1. 严格纠偏裙子链判定：只要骨骼名字里带 skirt/裙/裾 等，一律按裙子算
+        #    （防止误判进 sleeve 或 else，被强塞手臂和上胸碰撞体）
+        # -------------------------------------------------------------
+        chain_names_str = " ".join(j["bone"].lower() for j in v_joints)
+        is_real_skirt = is_skirt or any(
+            k in chain_names_str
+            for k in (
+                "skirt",
+                "裙",
+                "スカート",
+                "裾",
+                "dress",
+                "cape",
+                "マント",
+                "披风",
+                "apron",
+            )
+        )
+
         first_bone_name = v_joints[0]["bone"]
         root_bone = bones.get(first_bone_name)
 
-        if is_skirt:
-            is_left = False
-            is_right = False
-            b_name_low = first_bone_name.lower()
-            if any(k in b_name_low for k in ("_l", "left", "左")):
+        # 判断左/右侧别
+        is_left = any(k in chain_names_str for k in ("_l", "left", "左"))
+        is_right = any(k in chain_names_str for k in ("_r", "right", "右"))
+        if not is_left and not is_right and root_bone:
+            if root_bone.head_local.x > 0.02:
                 is_left = True
-            elif any(k in b_name_low for k in ("_r", "right", "右")):
+            elif root_bone.head_local.x < -0.02:
                 is_right = True
-            elif root_bone:
-                if root_bone.head_local.x > 0.02:
-                    is_left = True
-                elif root_bone.head_local.x < -0.02:
-                    is_right = True
 
+        target_tags = []
+
+        if is_real_skirt:
+            # 裙子/下摆：绝对严禁挂 UpperChest, Spine, Arms！只能分配腿部与臀部
             if is_left:
-                target_tags.append("UpperLegL")
-                target_tags.append("LowerLegL")
+                target_tags.extend(
+                    [t for t in ("UpperLegL", "LowerLegL") if t in spec_by_tag]
+                )
             elif is_right:
-                target_tags.append("UpperLegR")
-                target_tags.append("LowerLegR")
+                target_tags.extend(
+                    [t for t in ("UpperLegR", "LowerLegR") if t in spec_by_tag]
+                )
             else:
-                target_tags.append("UpperLegL")
-                target_tags.append("UpperLegR")
-
+                target_tags.extend(
+                    [t for t in ("UpperLegL", "UpperLegR") if t in spec_by_tag]
+                )
             if "Hips" in spec_by_tag:
                 target_tags.append("Hips")
 
         elif cat == "sleeve":
-            target_tags.extend(tags_by_region.get("arms", []))
-            target_tags.extend(tags_by_region.get("torso", []))
+            # 袖子：左袖只挂左臂，右袖只挂右臂，严禁跨臂交叉碰撞，不挂脊柱
+            if is_left:
+                target_tags.extend(
+                    [t for t in ("UpperArmL", "LowerArmL") if t in spec_by_tag]
+                )
+            elif is_right:
+                target_tags.extend(
+                    [t for t in ("UpperArmR", "LowerArmR") if t in spec_by_tag]
+                )
+            else:
+                target_tags.extend(tags_by_region.get("arms", []))
+
         elif cat in ("hair", "bangs"):
+            # 头发/刘海：只挂头部，后发可挂上胸
             target_tags.extend(tags_by_region.get("head", []))
-            if cat == "hair" and "UpperChest" in tags_by_region.get("torso", []):
+            if cat == "hair" and "UpperChest" in spec_by_tag:
                 target_tags.append("UpperChest")
+
         elif cat == "bust":
+            # 胸部：不挂身体碰撞体，防止初速度穿模爆弹
             pass
+
         else:
-            target_tags.extend(tags_by_region.get("torso", []))
+            # 其他挂饰：根据高度判定。胯部以下只挂腿/Hips，胯部以上只挂上胸/脊柱
+            root_z = root_bone.head_local.z if root_bone else 0.0
+            hips_z = bones["Hips"].head_local.z if "Hips" in bones else 0.0
+            if root_z < hips_z - 0.05:
+                if is_left:
+                    target_tags.extend(
+                        [t for t in ("UpperLegL", "LowerLegL") if t in spec_by_tag]
+                    )
+                elif is_right:
+                    target_tags.extend(
+                        [t for t in ("UpperLegR", "LowerLegR") if t in spec_by_tag]
+                    )
+                else:
+                    target_tags.extend(
+                        [t for t in ("UpperLegL", "UpperLegR") if t in spec_by_tag]
+                    )
+                if "Hips" in spec_by_tag:
+                    target_tags.append("Hips")
+            else:
+                if "UpperChest" in spec_by_tag:
+                    target_tags.append("UpperChest")
+                if "Spine" in spec_by_tag:
+                    target_tags.append("Spine")
 
         sp.collider_groups.clear()
         added_uuids = set()
@@ -286,6 +383,6 @@ def build_vrm1_spring_bones(
 
     print(
         f"   🧮 [VRM SpringBone 解算完成] 耗时 {time.perf_counter() - t_solve_start:.2f}s | "
-        f"springs={created_springs} 条 (center均强制为None, 纯参数解算)"
+        f"springs={created_springs} 条 (分布={cat_counts})"
     )
     return created_springs, col_count
