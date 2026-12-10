@@ -32,6 +32,7 @@ from utils.skeleton_utils import (
     safe_rename_bone,
     validate_and_assign_vrm_humanoid,
 )
+from utils.spring_utils import reset_rest_pose_and_ground
 from utils.vrm_springbone_builder import build_vrm1_spring_bones
 
 
@@ -46,6 +47,8 @@ def run(
     print(">>> [步骤 1] 规整 MMD 骨骼命名、保护弹簧骨与校验躯干/脚踝/眼部链路...")
     armature_obj = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
     if armature_obj:
+        # 强制重置 Rest Pose 坐标系并下沉接地，解决原作者浮空在半空中的问题
+        reset_rest_pose_and_ground(armature_obj)
         # 第一道闸门：彻底粉碎历史残存快照
         if SNAPSHOT_PROP in armature_obj:
             try:

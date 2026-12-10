@@ -1,3 +1,5 @@
+# --- START OF FILE step4_bake_texture.py ---
+
 import hashlib
 import json
 import os
@@ -71,6 +73,38 @@ def find_emissive_counterpart(disk_path, texture_dir):
     return None
 
 
+def alpha_bleed_rgba(arr, passes=8, valid_alpha_thresh=16.0):
+    """将有效像素颜色外扩到透明/半透明边界中，彻底消除饰品与边缘 Mipmap 黑边"""
+    alpha = arr[:, :, 3]
+    valid = alpha >= valid_alpha_thresh
+    if np.all(valid) or not np.any(valid):
+        return arr
+
+    out = arr.copy()
+    rgb = out[:, :, :3]
+    h, w = alpha.shape
+    for _ in range(passes):
+        need = ~valid
+        if not np.any(need):
+            break
+        acc = np.zeros_like(rgb)
+        cnt = np.zeros((h, w), dtype=np.float32)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            y_src = slice(max(0, -dy), h - max(0, dy))
+            x_src = slice(max(0, -dx), w - max(0, dx))
+            y_dst = slice(max(0, dy), h - max(0, -dy))
+            x_dst = slice(max(0, dx), w - max(0, -dx))
+            v_nb = valid[y_src, x_src]
+            acc[y_dst, x_dst][v_nb] += rgb[y_src, x_src][v_nb]
+            cnt[y_dst, x_dst][v_nb] += 1.0
+        fill = need & (cnt > 0.0)
+        if not np.any(fill):
+            break
+        rgb[fill] = acc[fill] / cnt[fill, None]
+        valid = valid | fill
+    return out
+
+
 def maybe_synthesize_black_bg_alpha(arr, role):
     if role != "fx_overlay":
         return arr
@@ -92,7 +126,7 @@ def detect_alpha_mode(rgba_arr, role, mat_or_img_name):
         return True, "BLEND"
 
     # 脸/皮肤/眼睛/口腔/常规服装(含UE packed mask 的 Up_D/Down_D) 强制 OPAQUE，避免被 UE 遮罩抠穿皮肤
-    if role not in ("lash_brow", "cutout_cloth"):
+    if role not in ("lash_brow", "cutout_cloth", "hair"):
         return False, "OPAQUE"
 
     if "noalpha" in name_low and "alpha" not in name_low.replace("noalpha", ""):
@@ -155,6 +189,9 @@ def run(texture_dir, max_tex_size=1024):
             arr = np.array(pil_img, dtype=np.float32)
             arr = maybe_synthesize_black_bg_alpha(arr, role)
             has_alpha, alpha_mode = detect_alpha_mode(arr, role, combined_name)
+
+            if has_alpha:
+                arr = alpha_bleed_rgba(arr, passes=8, valid_alpha_thresh=16.0)
 
             short_hash = hashlib.md5(img_name.encode("utf-8")).hexdigest()[:6]
             raw_base = os.path.basename(disk_path) if disk_path else img_name

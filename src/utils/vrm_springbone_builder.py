@@ -226,6 +226,10 @@ def build_vrm1_spring_bones(
         joint_param_list = []
         for idx_j in range(len(v_joints)):
             k_i, d_i, g_i = solved_params[idx_j]
+
+            # 🔑 关键修复：优先给 hit_r 赋默认初值 0.012，彻底杜绝 UnboundLocalError
+            hit_r = 0.012
+
             if is_skirt:
                 hit_r = 0.018
             elif cat in ("hair", "bangs"):
@@ -234,10 +238,25 @@ def build_vrm1_spring_bones(
                 hit_r = 0.005
             elif cat == "sleeve":
                 hit_r = 0.015
-            else:
-                hit_r = 0.012
-            joint_param_list.append((hit_r, k_i, d_i, g_i))
 
+            # 计算当前骨骼节点的物理长度
+            if idx_j < len(v_joints) - 1:
+                seg_len = (
+                    bones[v_joints[idx_j + 1]["bone"]].head_local
+                    - bones[v_joints[idx_j]["bone"]].head_local
+                ).length
+            else:
+                seg_len = 0.03
+
+            # 针对 < 25mm 的微型短骨骼降频避震
+            if seg_len < 0.025:
+                k_i = min(k_i, 1.0)
+                d_i = max(d_i, 0.55)
+            elif seg_len < 0.045:
+                k_i = min(k_i, 1.3)
+                d_i = max(d_i, 0.48)
+
+            joint_param_list.append((hit_r, k_i, d_i, g_i))
         sp = sb1.springs.add()
         sp_name = f"Spring_{v_joints[0]['bone']}_{ch['idx']}"
         if hasattr(sp, "vrm_name"):

@@ -7,7 +7,6 @@ from mathutils import Vector, kdtree
 
 from step0_mat_map import classify_surface_for_normals, extract_material_base_image
 from step0_springbone import snapshot_mmd_physics_to_armature
-from utils.spring_utils import SNAPSHOT_PROP
 
 
 def snapshot_custom_normals(mesh):
@@ -66,6 +65,7 @@ def get_head_bone_local_z(obj):
 def compute_welded_smooth_normals(
     orig_obj, poly_indices, smooth_passes=3, crease_deg=70.0
 ):
+    """在内存 bmesh 中按同材质焊接未合并裂缝，做纯法线空间平滑（不移动几何顶点）"""
     orig_mesh = orig_obj.data
     target_slots = {orig_mesh.polygons[p].material_index for p in poly_indices}
     cos_limit = math.cos(math.radians(crease_deg))
@@ -588,6 +588,7 @@ def repair_skin_normals(obj):
 
 
 def separate_coplanar_material_overlays(obj, offset=0.00025):
+    """检测重合材质面（含 顏+/腮红 等小面数贴片），按层级微推彻底消除 Z-fighting"""
     mesh = obj.data
     if not mesh.polygons or len(mesh.materials) < 2:
         return
@@ -746,6 +747,11 @@ def is_mmd_physics_or_garbage(obj):
                 "mmd_rigid",
                 "mmd_joint",
                 "cs_rigid",
+                "影",
+                "影子",
+                "阴影",
+                "ground",
+                "floor",
             )
         ):
             return True
@@ -773,15 +779,7 @@ def clear_mmd_armature_constraints():
 def run():
     print(">>> [步骤 0] 无损法线保护 + 皮肤代理法线重构 + 清理 mmd_tools 刚体/关节...")
 
-    # 清空可能残留的老快照
-    arm = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
-    if arm and SNAPSHOT_PROP in arm:
-        try:
-            del arm[SNAPSHOT_PROP]
-        except Exception:
-            pass
-
-    snapshot_mmd_physics_to_armature(arm, overwrite=True)
+    snapshot_mmd_physics_to_armature()
     clear_mmd_armature_constraints()
 
     removed_cnt = 0
@@ -796,6 +794,7 @@ def run():
         if obj.type != "MESH" or not obj.data:
             continue
 
+        # 清除 mmd_tools 生成的实心描边修改器（防止生成脏黑描边缝隙）
         for mod in list(obj.modifiers):
             if mod.type == "SOLIDIFY" and "mmd_edge" in mod.name.lower():
                 obj.modifiers.remove(mod)

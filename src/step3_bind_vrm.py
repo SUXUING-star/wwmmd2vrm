@@ -418,7 +418,7 @@ def configure_vrm_look_at(armature_obj, look_expr_pairs):
     )
 
 
-def run():
+def run(bind_expressions: bool = True):
     print(">>> [步骤 3/4] 开始将标准表情与视线绑定到 VRM 系统中...")
 
     armature_obj, mesh_objs = get_armature_and_shape_meshes()
@@ -433,615 +433,632 @@ def run():
 
     ext.spec_version = "1.0"
 
-    all_keys = [
-        kb.name
-        for m in mesh_objs
-        for kb in m.data.shape_keys.key_blocks
-        if kb.name.lower() not in ("basis", "base", "基础", "ベース")
-    ]
-    print(f"   📝 [原始形态键总览({len(all_keys)}个)] {all_keys}")
-
-    neutral_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "neutral",
-            "通常",
-            "真顔",
-            "無表情",
-            "无表情",
-            "normal",
-            "default",
-        ),
-        substrings=(),
-        prefer_first_per_mesh=True,
-    )
-
-    lip_a = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "あ",
-            "あ1",
-            "あ2",
-            "A",
-            "aa",
-            "ah",
-            "Mouth_A",
-            "M_A",
-            "Lip_A",
-            "vrc.v_aa",
-            "啊",
-            "阿",
-            "张嘴",
-            "张口",
-            "开口",
-        ),
-        substrings=("Mouth_A", "Lip_A", "v_aa", "口あ", "あ2", "张嘴", "张口", "开口"),
-        exclude_substrings=("あご", "あせ", "あわ", "怒", "angry"),
-        prefer_first_per_mesh=True,
-    )
-    lip_i = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "い",
-            "い1",
-            "I",
-            "ih",
-            "Mouth_I",
-            "M_I",
-            "Lip_I",
-            "vrc.v_ih",
-            "一",
-            "衣",
-            "伊",
-        ),
-        substrings=("Mouth_I", "Lip_I", "v_ih", "口い"),
-        exclude_substrings=("いろ", "いか", "怒"),
-        prefer_first_per_mesh=True,
-    )
-    lip_u = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "う",
-            "う1",
-            "U",
-            "ou",
-            "Mouth_U",
-            "M_U",
-            "Lip_U",
-            "vrc.v_ou",
-            "呜",
-            "乌",
-        ),
-        substrings=("Mouth_U", "Lip_U", "v_ou", "口う", "嘟嘴"),
-        exclude_substrings=("うで", "うら"),
-        prefer_first_per_mesh=True,
-    )
-    lip_e = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "え",
-            "え1",
-            "E",
-            "ee",
-            "eh",
-            "Mouth_E",
-            "M_E",
-            "Lip_E",
-            "vrc.v_ee",
-            "哎",
-            "诶",
-        ),
-        substrings=("Mouth_E", "Lip_E", "v_ee", "口え"),
-        exclude_substrings=("えり", "えがお"),
-        prefer_first_per_mesh=True,
-    )
-    lip_o = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "お",
-            "お1",
-            "O",
-            "oh",
-            "Mouth_O",
-            "M_O",
-            "Lip_O",
-            "vrc.v_oh",
-            "哦",
-            "喔",
-        ),
-        substrings=("Mouth_O", "Lip_O", "v_oh", "口お"),
-        exclude_substrings=("おこ", "おど"),
-        prefer_first_per_mesh=True,
-    )
-
-    blink_all = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "まばたき",
-            "まばたき2",
-            "両目",
-            "目閉じ",
-            "blink",
-            "Eye_Blink",
-            "Eye_Close",
-            "眨眼",
-            "闭眼",
-            "閉眼",
-            "双眼",
-        ),
-        substrings=(
-            "まばたき",
-            "目閉じ",
-            "Eye_Blink",
-            "Eye_Close",
-            "眨眼",
-            "闭眼",
-            "閉眼",
-        ),
-        exclude_substrings=("_L", "_R", "右", "左", "left", "right", "笑", "smile"),
-        prefer_first_per_mesh=True,
-    )
-    blink_l = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "ウィンク",
-            "ウィンク左",
-            "ウインク",
-            "ウインク左",
-            "blink_l",
-            "blink_left",
-            "wink_l",
-            "Eye_Blink_L",
-            "左眨眼",
-            "左闭眼",
-        ),
-        substrings=(
-            "ウィンク",
-            "ウインク",
-            "blink_l",
-            "wink_l",
-            "Eye_Blink_L",
-            "Eye_Close_L",
-            "左眨眼",
-            "左闭眼",
-        ),
-        exclude_substrings=("右", "_R", "right", "２", "2"),
-        prefer_first_per_mesh=True,
-    )
-    blink_r = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "ウィンク右",
-            "ウィンク２",
-            "ウィンク2",
-            "ウインク右",
-            "ウインク２",
-            "ウインク2",
-            "blink_r",
-            "blink_right",
-            "wink_r",
-            "Eye_Blink_R",
-            "右眨眼",
-            "右闭眼",
-        ),
-        substrings=(
-            "ウィンク右",
-            "ウィンク2",
-            "ウィンク２",
-            "ウインク右",
-            "ウインク2",
-            "ウインク２",
-            "blink_r",
-            "wink_r",
-            "Eye_Blink_R",
-            "Eye_Close_R",
-            "右眨眼",
-            "右闭眼",
-        ),
-        prefer_first_per_mesh=True,
-    )
-
-    look_excl = (
-        "blink",
-        "wink",
-        "ウィンク",
-        "ウインク",
-        "まばたき",
-        "眉",
-        "brow",
-        "close",
-        "笑",
-        "怒",
-        "口",
-        "lip",
-    )
-    look_up_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "look_up",
-            "lookup",
-            "vrc.look_up",
-            "EyeLookUp",
-            "Eye_Look_Up",
-            "Eye_Up",
-            "目上",
-            "上目",
-            "視線上",
-            "视线上",
-            "瞳上",
-            "上向き",
-            "上見",
-            "上看",
-        ),
-        substrings=(
-            "look_up",
-            "lookup",
-            "EyeLookUp",
-            "Eye_Up",
-            "視線上",
-            "视线上",
-            "上向き",
-            "目上",
-        ),
-        exclude_substrings=look_excl,
-        prefer_first_per_mesh=True,
-    )
-    look_down_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "look_down",
-            "lookdown",
-            "vrc.look_down",
-            "EyeLookDown",
-            "Eye_Look_Down",
-            "Eye_Down",
-            "目下",
-            "下目",
-            "視線下",
-            "视线下",
-            "瞳下",
-            "下向き",
-            "下見",
-            "下看",
-        ),
-        substrings=(
-            "look_down",
-            "lookdown",
-            "EyeLookDown",
-            "Eye_Down",
-            "視線下",
-            "视线下",
-            "下向き",
-            "目下",
-        ),
-        exclude_substrings=look_excl,
-        prefer_first_per_mesh=True,
-    )
-    look_left_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "look_left",
-            "lookleft",
-            "vrc.look_left",
-            "EyeLookLeft",
-            "Eye_Look_Left",
-            "Eye_Left",
-            "目左",
-            "視線左",
-            "视线左",
-            "瞳左",
-            "左向き",
-            "左見",
-            "左看",
-        ),
-        substrings=(
-            "look_left",
-            "lookleft",
-            "EyeLookLeft",
-            "Eye_Left",
-            "視線左",
-            "视线左",
-            "左向き",
-            "目左",
-        ),
-        exclude_substrings=look_excl,
-        prefer_first_per_mesh=True,
-    )
-    look_right_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "look_right",
-            "lookright",
-            "vrc.look_right",
-            "EyeLookRight",
-            "Eye_Look_Right",
-            "Eye_Right",
-            "目右",
-            "視線右",
-            "视线右",
-            "瞳右",
-            "右向き",
-            "右見",
-            "右看",
-        ),
-        substrings=(
-            "look_right",
-            "lookright",
-            "EyeLookRight",
-            "Eye_Right",
-            "視線右",
-            "视线右",
-            "右向き",
-            "目右",
-        ),
-        exclude_substrings=look_excl,
-        prefer_first_per_mesh=True,
-    )
-
-    # 若模型只有眼骨、没有自带视线形态键，则由眼骨旋转自动烘焙 look_up/down/left/right 形态键
-    missing_look_dirs = []
-    if not look_up_pairs:
-        missing_look_dirs.append("look_up")
-    if not look_down_pairs:
-        missing_look_dirs.append("look_down")
-    if not look_left_pairs:
-        missing_look_dirs.append("look_left")
-    if not look_right_pairs:
-        missing_look_dirs.append("look_right")
-
-    if missing_look_dirs:
-        synth = synthesize_look_shape_keys_from_eye_bones(
-            armature_obj, mesh_objs, missing_look_dirs
-        )
-        look_up_pairs = look_up_pairs or synth.get("look_up", [])
-        look_down_pairs = look_down_pairs or synth.get("look_down", [])
-        look_left_pairs = look_left_pairs or synth.get("look_left", [])
-        look_right_pairs = look_right_pairs or synth.get("look_right", [])
-
-    joy_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "笑い",
-            "笑顔",
-            "にこり",
-            "にっこり",
-            "happy",
-            "joy",
-            "smile",
-            "笑",
-            "微笑",
-            "开心",
-            "高兴",
-        ),
-        substrings=(
-            "笑い",
-            "笑顔",
-            "にこり",
-            "Eye_Smile",
-            "Happy",
-            "Joy",
-            "Smile",
-            "开心",
-            "微笑",
-        ),
-        exclude_substrings=("右", "左", "_L", "_R", "目"),
-        prefer_first_per_mesh=True,
-    )
-    if not joy_pairs:
-        joy_pairs = match_keys_in_meshes(
-            mesh_objs,
-            exact_names=("笑い目", "にこり"),
-            substrings=("笑い", "にこり"),
-            prefer_first_per_mesh=True,
-        )
-    joy_used = [k for _, k in joy_pairs]
-
-    fun_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "楽しい",
-            "楽",
-            "ほほえみ",
-            "微笑み",
-            "微笑",
-            "にこり",
-            "にこり2",
-            "にっこり",
-            "笑い目",
-            "うっとり",
-            "慈愛",
-            "和み",
-            "なごみ",
-            "穏やか",
-            "relaxed",
-            "fun",
-            "relax",
-            "calm",
-            "放松",
-            "愉快",
-        ),
-        substrings=(
-            "楽しい",
-            "ほほえみ",
-            "微笑",
-            "にこり",
-            "うっとり",
-            "慈愛",
-            "なごみ",
-            "和み",
-            "Relax",
-            "Fun",
-            "放松",
-        ),
-        exclude_substrings=("mouth", "lip", "口", "嘴", "右", "左", "_L", "_R"),
-        exclude_exact=joy_used,
-        prefer_first_per_mesh=True,
-    )
-
-    angry_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=("怒り", "おこ", "angry", "生气", "愤怒", "怒"),
-        substrings=("怒り", "おこ", "Angry", "生气", "愤怒"),
-        exclude_substrings=("右", "左", "_L", "_R"),
-        prefer_first_per_mesh=True,
-    )
-    sorrow_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "悲しい",
-            "悲しみ",
-            "悲しむ",
-            "悲し",
-            "哀",
-            "困る",
-            "困り",
-            "sorrow",
-            "sad",
-            "悲伤",
-            "伤心",
-            "难过",
-            "委屈",
-        ),
-        substrings=(
-            "悲しい",
-            "悲しみ",
-            "悲しむ",
-            "悲し",
-            "Sorrow",
-            "Sad",
-            "悲伤",
-            "伤心",
-            "难过",
-            "委屈",
-            "困る",
-            "困り",
-        ),
-        exclude_substrings=("右", "左", "_L", "_R"),
-        prefer_first_per_mesh=True,
-    )
-    surprised_pairs = match_keys_in_meshes(
-        mesh_objs,
-        exact_names=(
-            "びっくり",
-            "驚き",
-            "驚",
-            "見開き",
-            "surprised",
-            "surprise",
-            "惊讶",
-            "吃惊",
-            "惊",
-        ),
-        substrings=("びっくり", "驚き", "Surprise", "Shock", "惊讶", "吃惊"),
-        exclude_substrings=("右", "左", "_L", "_R"),
-        prefer_first_per_mesh=True,
-    )
-
-    STANDARD_MAP_VRM0 = {
-        "neutral": neutral_pairs,
-        "a": lip_a,
-        "i": lip_i,
-        "u": lip_u,
-        "e": lip_e,
-        "o": lip_o,
-        "blink": blink_all,
-        "blink_l": blink_l,
-        "blink_r": blink_r,
-        "lookup": look_up_pairs,
-        "lookdown": look_down_pairs,
-        "lookleft": look_left_pairs,
-        "lookright": look_right_pairs,
-        "joy": joy_pairs,
-        "angry": angry_pairs,
-        "sorrow": sorrow_pairs,
-        "fun": fun_pairs,
-    }
-
-    STANDARD_MAP_VRM1 = {
-        "neutral": neutral_pairs,
-        "aa": lip_a,
-        "ih": lip_i,
-        "ou": lip_u,
-        "ee": lip_e,
-        "oh": lip_o,
-        "blink": blink_all,
-        "blink_left": blink_l,
-        "blink_right": blink_r,
-        "look_up": look_up_pairs,
-        "look_down": look_down_pairs,
-        "look_left": look_left_pairs,
-        "look_right": look_right_pairs,
-        "happy": joy_pairs,
-        "angry": angry_pairs,
-        "sad": sorrow_pairs,
-        "relaxed": fun_pairs,
-        "surprised": surprised_pairs,
-    }
-
     bound_pairs_set = set()
     matched_presets = 0
-    for preset_name, pairs in STANDARD_MAP_VRM1.items():
-        if pairs:
-            matched_presets += 1
-            print(f"   🎭 [映射] {preset_name} -> {[k for _, k in pairs]}")
-        for m_obj, k_name in pairs:
-            bound_pairs_set.add((m_obj.name, k_name))
+    look_up_pairs = []
+    look_down_pairs = []
+    look_left_pairs = []
+    look_right_pairs = []
 
-    if not neutral_pairs:
-        print("   ℹ️ [预设] neutral 使用网格默认 Basis 状态（不绑定冗余空形态键）")
+    if bind_expressions:
+        all_keys = [
+            kb.name
+            for m in mesh_objs
+            for kb in m.data.shape_keys.key_blocks
+            if kb.name.lower() not in ("basis", "base", "基础", "ベース")
+        ]
+        print(f"   📝 [原始形态键总览({len(all_keys)}个)] {all_keys}")
 
-    if hasattr(ext, "vrm0") and hasattr(ext.vrm0, "blend_shape_master"):
-        vrm0_groups = ext.vrm0.blend_shape_master.blend_shape_groups
-        vrm0_groups.clear()
+        neutral_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "neutral",
+                "通常",
+                "真顔",
+                "無表情",
+                "无表情",
+                "normal",
+                "default",
+            ),
+            substrings=(),
+            prefer_first_per_mesh=True,
+        )
 
-        for preset_name, pairs in STANDARD_MAP_VRM0.items():
-            if not pairs:
-                continue
-            group = vrm0_groups.add()
-            group.name = preset_name
-            set_vrm0_preset_safe(group, preset_name)
+        lip_a = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "あ",
+                "あ1",
+                "あ2",
+                "A",
+                "aa",
+                "ah",
+                "Mouth_A",
+                "M_A",
+                "Lip_A",
+                "vrc.v_aa",
+                "啊",
+                "阿",
+                "张嘴",
+                "张口",
+                "开口",
+            ),
+            substrings=(
+                "Mouth_A",
+                "Lip_A",
+                "v_aa",
+                "口あ",
+                "あ2",
+                "张嘴",
+                "张口",
+                "开口",
+            ),
+            exclude_substrings=("あご", "あせ", "あわ", "怒", "angry"),
+            prefer_first_per_mesh=True,
+        )
+        lip_i = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "い",
+                "い1",
+                "I",
+                "ih",
+                "Mouth_I",
+                "M_I",
+                "Lip_I",
+                "vrc.v_ih",
+                "一",
+                "衣",
+                "伊",
+            ),
+            substrings=("Mouth_I", "Lip_I", "v_ih", "口い"),
+            exclude_substrings=("いろ", "いか", "怒"),
+            prefer_first_per_mesh=True,
+        )
+        lip_u = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "う",
+                "う1",
+                "U",
+                "ou",
+                "Mouth_U",
+                "M_U",
+                "Lip_U",
+                "vrc.v_ou",
+                "呜",
+                "乌",
+            ),
+            substrings=("Mouth_U", "Lip_U", "v_ou", "口う", "嘟嘴"),
+            exclude_substrings=("うで", "うら"),
+            prefer_first_per_mesh=True,
+        )
+        lip_e = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "え",
+                "え1",
+                "E",
+                "ee",
+                "eh",
+                "Mouth_E",
+                "M_E",
+                "Lip_E",
+                "vrc.v_ee",
+                "哎",
+                "诶",
+            ),
+            substrings=("Mouth_E", "Lip_E", "v_ee", "口え"),
+            exclude_substrings=("えり", "えがお"),
+            prefer_first_per_mesh=True,
+        )
+        lip_o = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "お",
+                "お1",
+                "O",
+                "oh",
+                "Mouth_O",
+                "M_O",
+                "Lip_O",
+                "vrc.v_oh",
+                "哦",
+                "喔",
+            ),
+            substrings=("Mouth_O", "Lip_O", "v_oh", "口お"),
+            exclude_substrings=("おこ", "おど"),
+            prefer_first_per_mesh=True,
+        )
+
+        blink_all = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "まばたき",
+                "まばたき2",
+                "両目",
+                "目閉じ",
+                "blink",
+                "Eye_Blink",
+                "Eye_Close",
+                "眨眼",
+                "闭眼",
+                "閉眼",
+                "双眼",
+            ),
+            substrings=(
+                "まばたき",
+                "目閉じ",
+                "Eye_Blink",
+                "Eye_Close",
+                "眨眼",
+                "闭眼",
+                "閉眼",
+            ),
+            exclude_substrings=("_L", "_R", "右", "左", "left", "right", "笑", "smile"),
+            prefer_first_per_mesh=True,
+        )
+        blink_l = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "ウィンク",
+                "ウィンク左",
+                "ウインク",
+                "ウインク左",
+                "blink_l",
+                "blink_left",
+                "wink_l",
+                "Eye_Blink_L",
+                "左眨眼",
+                "左闭眼",
+            ),
+            substrings=(
+                "ウィンク",
+                "ウインク",
+                "blink_l",
+                "wink_l",
+                "Eye_Blink_L",
+                "Eye_Close_L",
+                "左眨眼",
+                "左闭眼",
+            ),
+            exclude_substrings=("右", "_R", "right", "２", "2"),
+            prefer_first_per_mesh=True,
+        )
+        blink_r = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "ウィンク右",
+                "ウィンク２",
+                "ウィンク2",
+                "ウインク右",
+                "ウインク２",
+                "ウインク2",
+                "blink_r",
+                "blink_right",
+                "wink_r",
+                "Eye_Blink_R",
+                "右眨眼",
+                "右闭眼",
+            ),
+            substrings=(
+                "ウィンク右",
+                "ウィンク2",
+                "ウィンク２",
+                "ウインク右",
+                "ウインク2",
+                "ウインク２",
+                "blink_r",
+                "wink_r",
+                "Eye_Blink_R",
+                "Eye_Close_R",
+                "右眨眼",
+                "右闭眼",
+            ),
+            prefer_first_per_mesh=True,
+        )
+
+        look_excl = (
+            "blink",
+            "wink",
+            "ウィンク",
+            "ウインク",
+            "まばたき",
+            "眉",
+            "brow",
+            "close",
+            "笑",
+            "怒",
+            "口",
+            "lip",
+        )
+        look_up_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "look_up",
+                "lookup",
+                "vrc.look_up",
+                "EyeLookUp",
+                "Eye_Look_Up",
+                "Eye_Up",
+                "目上",
+                "上目",
+                "視線上",
+                "视线上",
+                "瞳上",
+                "上向き",
+                "上見",
+                "上看",
+            ),
+            substrings=(
+                "look_up",
+                "lookup",
+                "EyeLookUp",
+                "Eye_Up",
+                "視線上",
+                "视线上",
+                "上向き",
+                "目上",
+            ),
+            exclude_substrings=look_excl,
+            prefer_first_per_mesh=True,
+        )
+        look_down_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "look_down",
+                "lookdown",
+                "vrc.look_down",
+                "EyeLookDown",
+                "Eye_Look_Down",
+                "Eye_Down",
+                "目下",
+                "下目",
+                "視線下",
+                "视线下",
+                "瞳下",
+                "下向き",
+                "下見",
+                "下看",
+            ),
+            substrings=(
+                "look_down",
+                "lookdown",
+                "EyeLookDown",
+                "Eye_Down",
+                "視線下",
+                "视线下",
+                "下向き",
+                "目下",
+            ),
+            exclude_substrings=look_excl,
+            prefer_first_per_mesh=True,
+        )
+        look_left_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "look_left",
+                "lookleft",
+                "vrc.look_left",
+                "EyeLookLeft",
+                "Eye_Look_Left",
+                "Eye_Left",
+                "目左",
+                "視線左",
+                "视线左",
+                "瞳左",
+                "左向き",
+                "左見",
+                "左看",
+            ),
+            substrings=(
+                "look_left",
+                "lookleft",
+                "EyeLookLeft",
+                "Eye_Left",
+                "視線左",
+                "视线左",
+                "左向き",
+                "目左",
+            ),
+            exclude_substrings=look_excl,
+            prefer_first_per_mesh=True,
+        )
+        look_right_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "look_right",
+                "lookright",
+                "vrc.look_right",
+                "EyeLookRight",
+                "Eye_Look_Right",
+                "Eye_Right",
+                "目右",
+                "視線右",
+                "视线右",
+                "瞳右",
+                "右向き",
+                "右見",
+                "右看",
+            ),
+            substrings=(
+                "look_right",
+                "lookright",
+                "EyeLookRight",
+                "Eye_Right",
+                "視線右",
+                "视线右",
+                "右向き",
+                "目右",
+            ),
+            exclude_substrings=look_excl,
+            prefer_first_per_mesh=True,
+        )
+
+        # 若模型只有眼骨、没有自带视线形态键，则由眼骨旋转自动烘焙 look_up/down/left/right 形态键
+        missing_look_dirs = []
+        if not look_up_pairs:
+            missing_look_dirs.append("look_up")
+        if not look_down_pairs:
+            missing_look_dirs.append("look_down")
+        if not look_left_pairs:
+            missing_look_dirs.append("look_left")
+        if not look_right_pairs:
+            missing_look_dirs.append("look_right")
+
+        if missing_look_dirs:
+            synth = synthesize_look_shape_keys_from_eye_bones(
+                armature_obj, mesh_objs, missing_look_dirs
+            )
+            look_up_pairs = look_up_pairs or synth.get("look_up", [])
+            look_down_pairs = look_down_pairs or synth.get("look_down", [])
+            look_left_pairs = look_left_pairs or synth.get("look_left", [])
+            look_right_pairs = look_right_pairs or synth.get("look_right", [])
+
+        joy_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "笑い",
+                "笑顔",
+                "にこり",
+                "にっこり",
+                "happy",
+                "joy",
+                "smile",
+                "笑",
+                "微笑",
+                "开心",
+                "高兴",
+            ),
+            substrings=(
+                "笑い",
+                "笑顔",
+                "にこり",
+                "Eye_Smile",
+                "Happy",
+                "Joy",
+                "Smile",
+                "开心",
+                "微笑",
+            ),
+            exclude_substrings=("右", "左", "_L", "_R", "目"),
+            prefer_first_per_mesh=True,
+        )
+        if not joy_pairs:
+            joy_pairs = match_keys_in_meshes(
+                mesh_objs,
+                exact_names=("笑い目", "にこり"),
+                substrings=("笑い", "にこり"),
+                prefer_first_per_mesh=True,
+            )
+        joy_used = [k for _, k in joy_pairs]
+
+        fun_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "楽しい",
+                "楽",
+                "ほほえみ",
+                "微笑み",
+                "微笑",
+                "にこり",
+                "にこり2",
+                "にっこり",
+                "笑い目",
+                "うっとり",
+                "慈愛",
+                "和み",
+                "なごみ",
+                "穏やか",
+                "relaxed",
+                "fun",
+                "relax",
+                "calm",
+                "放松",
+                "愉快",
+            ),
+            substrings=(
+                "楽しい",
+                "ほほえみ",
+                "微笑",
+                "にこり",
+                "うっとり",
+                "慈愛",
+                "なごみ",
+                "和み",
+                "Relax",
+                "Fun",
+                "放松",
+            ),
+            exclude_substrings=("mouth", "lip", "口", "嘴", "右", "左", "_L", "_R"),
+            exclude_exact=joy_used,
+            prefer_first_per_mesh=True,
+        )
+
+        angry_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=("怒り", "おこ", "angry", "生气", "愤怒", "怒"),
+            substrings=("怒り", "おこ", "Angry", "生气", "愤怒"),
+            exclude_substrings=("右", "左", "_L", "_R"),
+            prefer_first_per_mesh=True,
+        )
+        sorrow_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "悲しい",
+                "悲しみ",
+                "悲しむ",
+                "悲し",
+                "哀",
+                "困る",
+                "困り",
+                "sorrow",
+                "sad",
+                "悲伤",
+                "伤心",
+                "难过",
+                "委屈",
+            ),
+            substrings=(
+                "悲しい",
+                "悲しみ",
+                "悲しむ",
+                "悲し",
+                "Sorrow",
+                "Sad",
+                "悲伤",
+                "伤心",
+                "难过",
+                "委屈",
+                "困る",
+                "困り",
+            ),
+            exclude_substrings=("右", "左", "_L", "_R"),
+            prefer_first_per_mesh=True,
+        )
+        surprised_pairs = match_keys_in_meshes(
+            mesh_objs,
+            exact_names=(
+                "びっくり",
+                "驚き",
+                "驚",
+                "見開き",
+                "surprised",
+                "surprise",
+                "惊讶",
+                "吃惊",
+                "惊",
+            ),
+            substrings=("びっくり", "驚き", "Surprise", "Shock", "惊讶", "吃惊"),
+            exclude_substrings=("右", "左", "_L", "_R"),
+            prefer_first_per_mesh=True,
+        )
+
+        STANDARD_MAP_VRM0 = {
+            "neutral": neutral_pairs,
+            "a": lip_a,
+            "i": lip_i,
+            "u": lip_u,
+            "e": lip_e,
+            "o": lip_o,
+            "blink": blink_all,
+            "blink_l": blink_l,
+            "blink_r": blink_r,
+            "lookup": look_up_pairs,
+            "lookdown": look_down_pairs,
+            "lookleft": look_left_pairs,
+            "lookright": look_right_pairs,
+            "joy": joy_pairs,
+            "angry": angry_pairs,
+            "sorrow": sorrow_pairs,
+            "fun": fun_pairs,
+        }
+
+        STANDARD_MAP_VRM1 = {
+            "neutral": neutral_pairs,
+            "aa": lip_a,
+            "ih": lip_i,
+            "ou": lip_u,
+            "ee": lip_e,
+            "oh": lip_o,
+            "blink": blink_all,
+            "blink_left": blink_l,
+            "blink_right": blink_r,
+            "look_up": look_up_pairs,
+            "look_down": look_down_pairs,
+            "look_left": look_left_pairs,
+            "look_right": look_right_pairs,
+            "happy": joy_pairs,
+            "angry": angry_pairs,
+            "sad": sorrow_pairs,
+            "relaxed": fun_pairs,
+            "surprised": surprised_pairs,
+        }
+
+        for preset_name, pairs in STANDARD_MAP_VRM1.items():
+            if pairs:
+                matched_presets += 1
+                print(f"   🎭 [映射] {preset_name} -> {[k for _, k in pairs]}")
             for m_obj, k_name in pairs:
-                bind = group.binds.add()
-                bind.mesh.mesh_object_name = m_obj.name
-                bind.index = k_name
-                bind.weight = get_key_weight(k_name, is_vrm0=True)
+                bound_pairs_set.add((m_obj.name, k_name))
 
-        if surprised_pairs:
-            group = vrm0_groups.add()
-            group.name = "surprised"
-            set_vrm0_preset_safe(group, "unknown")
-            for m_obj, k_name in surprised_pairs:
-                bind = group.binds.add()
-                bind.mesh.mesh_object_name = m_obj.name
-                bind.index = k_name
-                bind.weight = get_key_weight(k_name, is_vrm0=True)
+        if not neutral_pairs:
+            print("   ℹ️ [预设] neutral 使用网格默认 Basis 状态（不绑定冗余空形态键）")
 
-    if hasattr(ext, "vrm1") and hasattr(ext.vrm1, "expressions"):
-        vrm1_p = ext.vrm1.expressions.preset
-        for preset_attr, pairs in STANDARD_MAP_VRM1.items():
-            if not hasattr(vrm1_p, preset_attr):
-                continue
-            expr_item = getattr(vrm1_p, preset_attr)
-            if hasattr(expr_item, "morph_target_binds"):
-                expr_item.morph_target_binds.clear()
+        if hasattr(ext, "vrm0") and hasattr(ext.vrm0, "blend_shape_master"):
+            vrm0_groups = ext.vrm0.blend_shape_master.blend_shape_groups
+            vrm0_groups.clear()
+
+            for preset_name, pairs in STANDARD_MAP_VRM0.items():
+                if not pairs:
+                    continue
+                group = vrm0_groups.add()
+                group.name = preset_name
+                set_vrm0_preset_safe(group, preset_name)
                 for m_obj, k_name in pairs:
-                    bind = expr_item.morph_target_binds.add()
-                    set_vrm1_bind_node(bind, m_obj)
+                    bind = group.binds.add()
+                    bind.mesh.mesh_object_name = m_obj.name
                     bind.index = k_name
-                    bind.weight = get_key_weight(k_name, is_vrm0=False)
+                    bind.weight = get_key_weight(k_name, is_vrm0=True)
 
-                if preset_attr in ("happy", "relaxed") or any(
-                    is_eye_closing_key(k) for _, k in pairs
-                ):
-                    if preset_attr not in ("blink", "blink_left", "blink_right"):
-                        set_vrm1_override(expr_item, "override_blink", "block")
-                if preset_attr == "surprised" and any(
-                    is_mouth_key(k) for _, k in pairs
-                ):
-                    set_vrm1_override(expr_item, "override_mouth", "block")
+            if surprised_pairs:
+                group = vrm0_groups.add()
+                group.name = "surprised"
+                set_vrm0_preset_safe(group, "unknown")
+                for m_obj, k_name in surprised_pairs:
+                    bind = group.binds.add()
+                    bind.mesh.mesh_object_name = m_obj.name
+                    bind.index = k_name
+                    bind.weight = get_key_weight(k_name, is_vrm0=True)
 
-        if hasattr(ext.vrm1.expressions, "custom"):
-            ext.vrm1.expressions.custom.clear()
+        if hasattr(ext, "vrm1") and hasattr(ext.vrm1, "expressions"):
+            vrm1_p = ext.vrm1.expressions.preset
+            for preset_attr, pairs in STANDARD_MAP_VRM1.items():
+                if not hasattr(vrm1_p, preset_attr):
+                    continue
+                expr_item = getattr(vrm1_p, preset_attr)
+                if hasattr(expr_item, "morph_target_binds"):
+                    expr_item.morph_target_binds.clear()
+                    for m_obj, k_name in pairs:
+                        bind = expr_item.morph_target_binds.add()
+                        set_vrm1_bind_node(bind, m_obj)
+                        bind.index = k_name
+                        bind.weight = get_key_weight(k_name, is_vrm0=False)
+
+                    if preset_attr in ("happy", "relaxed") or any(
+                        is_eye_closing_key(k) for _, k in pairs
+                    ):
+                        if preset_attr not in ("blink", "blink_left", "blink_right"):
+                            set_vrm1_override(expr_item, "override_blink", "block")
+                    if preset_attr == "surprised" and any(
+                        is_mouth_key(k) for _, k in pairs
+                    ):
+                        set_vrm1_override(expr_item, "override_mouth", "block")
+
+            if hasattr(ext.vrm1.expressions, "custom"):
+                ext.vrm1.expressions.custom.clear()
+    else:
+        print("   ℹ️ [测试模式] 已关闭表情形态键绑定 (bind_expressions=False)")
 
     configure_vrm_look_at(
         armature_obj,

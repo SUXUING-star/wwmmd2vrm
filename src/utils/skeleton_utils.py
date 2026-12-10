@@ -518,9 +518,11 @@ def decimate_spring_chains_budgeted(
             all_spring_bones.update(ch)
             part = sp_spec.get("part") or classify_spring_part(ch[0])
             span = (bones[ch[-1]].head_local - bones[ch[0]].head_local).length
-            # 前/侧裙摆只要 >=0.12m 就保 3 节（确保大腿中段存在碰撞关节！）
-            if part in ("front_skirt", "side_skirt", "sleeve"):
-                target_len = 4 if span >= 0.40 else (3 if span >= 0.12 else 2)
+
+            # 🔑 关键修复：裙子与手臂飘带如果总长 > 250mm，必须保留至少 3~4 节关节！
+            # 杜绝裁减成 450mm 单节硬木棍
+            if part in ("front_skirt", "side_skirt", "skirt", "sleeve"):
+                target_len = 4 if span >= 0.35 else (3 if span >= 0.15 else 2)
             else:
                 target_len = 4 if span >= 0.40 else (3 if span >= 0.18 else 2)
             chains_info.append(
@@ -556,6 +558,13 @@ def decimate_spring_chains_budgeted(
 
     def pop_best_interior(target_info):
         ch = target_info["chain"]
+        # 🔑 裙子与手臂飘带长链（>200mm）至少保留 3 节关节，不许再拆
+        if (
+            target_info["part"] in ("front_skirt", "side_skirt", "skirt", "sleeve")
+            and target_info["span"] > 0.20
+            and len(ch) <= 3
+        ):
+            return False
         best_i = 1
         best_score = float("inf")
         for i in range(1, len(ch) - 1):

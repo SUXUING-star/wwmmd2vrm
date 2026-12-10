@@ -1,9 +1,115 @@
+# --- START OF FILE step5_mtoon_materials.py ---
+
 import json
 import os
 
 import bpy
 
 from step0_mat_map import classify_material_role, extract_material_base_image
+
+DOUBLE_SIDED_KEYWORDS = (
+    "skirt",
+    "dress",
+    "裙",
+    "スカート",
+    "裾",
+    "下摆",
+    "下擺",
+    "cape",
+    "cloak",
+    "マント",
+    "披风",
+    "披風",
+    "斗篷",
+    "ribbon",
+    "tie",
+    "リボン",
+    "飘带",
+    "飄帶",
+    "丝带",
+    "絲帶",
+    "带",
+    "帶",
+    "纽",
+    "紐",
+    "吊带",
+    "ストラップ",
+    "sleeve",
+    "袖",
+    "frill",
+    "フリル",
+    "荷叶边",
+    "蕾丝",
+    "レース",
+    "pant",
+    "pan",
+    "下着",
+    "パンツ",
+    "底裤",
+    "内裤",
+    "安全裤",
+    "裤",
+    "褲",
+    "cloth",
+    "衣",
+    "饰",
+    "飾",
+    "链",
+    "鏈",
+    "穗",
+    "佩",
+    "挂",
+    "掛",
+    "羽",
+    "翼",
+    "hair",
+    "bangs",
+    "发",
+    "髮",
+    "髪",
+    "piao",
+    "ornament",
+    "accessory",
+    "pendant",
+)
+
+ACCESSORY_OVERLAY_KEYWORDS = (
+    "饰",
+    "飾",
+    "带",
+    "帶",
+    "链",
+    "鏈",
+    "穗",
+    "佩",
+    "挂",
+    "掛",
+    "纽",
+    "紐",
+    "ribbon",
+    "strap",
+    "piao",
+    "pendant",
+    "accessory",
+    "ornament",
+    "brooch",
+    "badge",
+    "necklace",
+    "earring",
+    "ring",
+    "charm",
+    "tassel",
+    "tie",
+    "bow",
+)
+
+
+def is_double_sided_material(mat_name: str, role: str) -> bool:
+    """强制对饰品、飘带、挂件、裙子、薄片布料、头发、睫毛等单层网格开启双面渲染"""
+    if role in ("lash_brow", "fx_overlay", "cutout_cloth", "hair"):
+        return True
+    low = mat_name.lower()
+    return any(kw in low for kw in DOUBLE_SIDED_KEYWORDS)
 
 
 def load_baked_img(texture_dir, filename, colorspace="sRGB"):
@@ -88,6 +194,8 @@ def run(texture_dir):
         diffuse_rgb, mat_alpha, is_double_sided = extract_mmd_or_bsdf_props(mat)
         orig_img_name = orig_img.name if orig_img else ""
         role = classify_material_role(mat.name, orig_img_name)
+        mat_name_low = mat.name.lower()
+        is_accessory = any(kw in mat_name_low for kw in ACCESSORY_OVERLAY_KEYWORDS)
 
         info = manifest.get(orig_img_name, {})
         lit_img = load_baked_img(texture_dir, info.get("lit"), "sRGB") or orig_img
@@ -101,7 +209,12 @@ def run(texture_dir):
         mat.use_nodes = True
         gltf = ext.mtoon1
         gltf.enabled = True
-        gltf.double_sided = is_double_sided
+
+        # 🔑 1. 强制对饰品/飘带/下摆/头发开启双面渲染，杜绝背面向摄影机时透视消失
+        final_double_sided = is_double_sided or is_double_sided_material(mat.name, role)
+        gltf.double_sided = final_double_sided
+        if hasattr(mat, "use_backface_culling"):
+            mat.use_backface_culling = not final_double_sided
 
         if lit_img:
             try:
@@ -124,7 +237,7 @@ def run(texture_dir):
         suggested_alpha = info.get("alpha_mode", "OPAQUE")
         if mat_alpha < 0.99 or role == "fx_overlay" or suggested_alpha == "BLEND":
             gltf.alpha_mode = "BLEND"
-        elif role in ("lash_brow", "cutout_cloth") and (
+        elif (role in ("lash_brow", "cutout_cloth") or is_accessory) and (
             suggested_alpha == "MASK" or info.get("has_alpha")
         ):
             gltf.alpha_mode = "MASK"
@@ -132,9 +245,27 @@ def run(texture_dir):
         else:
             gltf.alpha_mode = "OPAQUE"
 
+        # 🔑 2. Z-Write & 渲染队列 (Render Queue) 关键修复：彻底解决物理在前、视觉在内的 GPU 穿透 Bug！
         mtoon = gltf.extensions.vrmc_materials_mtoon
-        mtoon.transparent_with_z_write = False
-        mtoon.render_queue_offset_number = 1 if gltf.alpha_mode == "BLEND" else 0
+        if gltf.alpha_mode == "BLEND":
+            # 核心：长饰品、飘带、布料、头发开启 Z-Write 强行写入 GPU 深度缓冲区！
+            # 只有面部贴花/腮红/眼影/泪区 (fx_overlay) 才关闭 Z-Write
+            mtoon.transparent_with_z_write = role != "fx_overlay" and mat_alpha > 0.05
+
+            # 核心：根据材质层级指定渲染队列 Render Queue Offset
+            # OPAQUE/MASK = 0
+            # BLEND 基础服装/皮肤 = 1
+            # BLEND 长饰品/飘带/肩带/挂件 = 3 (优先于衣服渲染，强行压在衣服前)
+            # BLEND 脸部贴画/眼部特效 = 5
+            if role == "fx_overlay":
+                mtoon.render_queue_offset_number = 5
+            elif is_accessory or role in ("cutout_cloth", "lash_brow"):
+                mtoon.render_queue_offset_number = 3
+            else:
+                mtoon.render_queue_offset_number = 1
+        else:
+            mtoon.transparent_with_z_write = False
+            mtoon.render_queue_offset_number = 0
 
         tint = get_shade_tint_tuple(role)
         if lit_img:
