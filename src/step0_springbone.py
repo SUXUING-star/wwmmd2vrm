@@ -3,6 +3,7 @@ import json
 import bpy
 
 from step1_bone_map import is_physics_or_spring_bone
+from utils.spring_solver import solve_chain_spring_params
 from utils.spring_utils import (
     SNAPSHOT_PROP,
     classify_chain_part_spatial,
@@ -14,9 +15,90 @@ from utils.spring_utils import (
     is_bust_bone_name,
     is_excluded_from_spring,
 )
-from utils.vrm_springbone_builder import build_vrm1_spring_bones
 
 _classify_spring_part = classify_spring_part
+
+
+def build_vrm1_spring_bones(
+    armature_obj, snapshot_data, rename_map=None, overwrite=True
+):
+    """直接将快照的弹簧链数据写入 VRM 1.0 spring_bone1.springs（纯弹簧物理解算，零碰撞体，零裙子改骨）"""
+    ext = getattr(armature_obj.data, "vrm_addon_extension", None)
+    if not ext or not hasattr(ext, "spring_bone1"):
+        return 0, 0
+
+    rename_map = rename_map or {}
+    bones = armature_obj.data.bones
+    ext.spec_version = "1.0"
+    sb1 = ext.spring_bone1
+
+    if overwrite:
+        sb1.springs.clear()
+        sb1.collider_groups.clear()
+        sb1.colliders.clear()
+
+    springs_spec = snapshot_data.get("springs", [])
+    if not springs_spec:
+        return 0, 0
+
+    created = 0
+    for idx, sp_spec in enumerate(springs_spec):
+        raw_joints = sp_spec.get("joints", [])
+        valid_bones = []
+        seen = set()
+        for j in raw_joints:
+            bname = rename_map.get(j.get("bone"), j.get("bone"))
+            if bname and bname in bones and bname not in seen:
+                seen.add(bname)
+                valid_bones.append(bname)
+
+        if len(valid_bones) < 2:
+            continue
+
+        cat = sp_spec.get("part") or classify_spring_part(valid_bones[0])
+        seg_lens = [
+            (
+                bones[valid_bones[i + 1]].head_local - bones[valid_bones[i]].head_local
+            ).length
+            for i in range(len(valid_bones) - 1)
+        ]
+
+        solved_res = solve_chain_spring_params(cat, seg_lens)
+        solved_params = solved_res[0] if isinstance(solved_res, tuple) else solved_res
+
+        sp = sb1.springs.add()
+        sp_name = f"Spring_{valid_bones[0]}_{idx}"
+        if hasattr(sp, "vrm_name"):
+            sp.vrm_name = sp_name
+        elif hasattr(sp, "name"):
+            sp.name = sp_name
+
+        if hasattr(sp, "center") and hasattr(sp.center, "bone_name"):
+            sp.center.bone_name = ""
+
+        sp.joints.clear()
+        for i, bname in enumerate(valid_bones):
+            j = sp.joints.add()
+            if hasattr(j, "node") and hasattr(j.node, "bone_name"):
+                j.node.bone_name = bname
+
+            k_i, d_i, g_i = (
+                solved_params[i] if i < len(solved_params) else solved_params[-1]
+            )
+            if hasattr(j, "hit_radius"):
+                j.hit_radius = 0.0
+            if hasattr(j, "stiffness"):
+                j.stiffness = k_i
+            if hasattr(j, "drag_force"):
+                j.drag_force = d_i
+            if hasattr(j, "gravity_power"):
+                j.gravity_power = g_i
+            if hasattr(j, "gravity_dir"):
+                j.gravity_dir = (0.0, 0.0, -1.0)
+
+        created += 1
+
+    return created, 0
 
 
 def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=True):
@@ -151,8 +233,7 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=True):
     }
     armature_obj[SNAPSHOT_PROP] = json.dumps(snap, ensure_ascii=False)
     print(
-        f"   🌸 [SpringBone 快照] 提取 {len(springs)} 条纯拓扑弹簧链（{total_joints} 个关节, 分布={cat_counts}），"
-        f"已剔除所有 MMD 脏刚度/脏重力参数。"
+        f"   🌸 [SpringBone 快照] 提取 {len(springs)} 条纯拓扑弹簧链（{total_joints} 个关节, 分布={cat_counts}）。"
     )
     return True
 
@@ -219,9 +300,7 @@ def extract_mmd_spring_bones_to_vrm(armature_obj=None, overwrite=False):
     if not ext or not hasattr(ext, "spring_bone1"):
         return 0, 0
     if not overwrite and len(getattr(ext.spring_bone1, "springs", [])) > 0:
-        return len(ext.spring_bone1.springs), len(
-            getattr(ext.spring_bone1, "colliders", [])
-        )
+        return len(ext.spring_bone1.springs), 0
 
     if snapshot_mmd_physics_to_armature(armature_obj, overwrite=overwrite):
         return apply_mmd_spring_snapshot_to_vrm(armature_obj, overwrite=overwrite)

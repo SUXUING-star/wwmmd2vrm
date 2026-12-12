@@ -13,8 +13,6 @@ def _reload_pipeline_modules():
         "utils.spring_utils",
         "utils.spring_solver",
         "utils.skeleton_utils",
-        "utils.vrm_skirt_rig",
-        "utils.vrm_springbone_builder",
         "step0_mat_map",
         "step0_springbone",
         "step0_clean",
@@ -75,7 +73,6 @@ def resolve_config_paths(config):
 
 
 def run(config):
-    # 入口第一步：强制 reload 所有工具包与步骤模块
     _reload_pipeline_modules()
 
     import step0_clean
@@ -97,7 +94,6 @@ def run(config):
     ground_to_zero = bool(config.get("ground_to_zero", True))
     fix_high_heel_rig = bool(config.get("fix_high_heel_rig", False))
 
-    # 读取配置项（默认绑定表情 True）
     bind_expressions = config.get("bind_expressions", True)
 
     print(f"\n>>> [wwmmd2vrm] 开始处理模型: {jp} -> {en}")
