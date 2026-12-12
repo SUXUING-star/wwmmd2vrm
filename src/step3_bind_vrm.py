@@ -2,8 +2,7 @@ import math
 import re
 
 import bpy
-import numpy as np
-from mathutils import Matrix, Vector
+from mathutils import Vector
 
 from step2_shapekey import get_armature_and_shape_meshes
 from utils.skeleton_utils import collect_weighted_bone_names, get_bound_meshes
@@ -175,169 +174,80 @@ def is_mesh_bound_to_armature(obj, armature_obj):
     return False
 
 
-def synthesize_look_shape_keys_from_eye_bones(
-    armature_obj, mesh_objs, missing_dirs, deg_v=10.0, deg_h=12.0
-):
-    """当模型缺少 look 形态键时，基于 LeftEye / RightEye 眼骨权重与枢轴自动烘焙真实的视线形态键"""
-    if not missing_dirs:
-        return {}
-
+def normalize_eye_bones_orientation(armature_obj, bound_meshes):
+    """
+    修复 MMD 眼骨乱晃的核心：
+    1. MMD 眼骨原来的 tail 经常朝向奇怪的方向或带有畸形 Roll 角，导致 VRM LookAt 旋转轴错乱（往左看变成斜翻白眼）。
+    2. MMD 二次元眼睛是平面贴片，若眼骨 head 贴在瞳孔表面，转眼时瞳孔会飞出眼眶；将其轴心适度向脑后深处微调，并将骨骼统一朝向正前方 (-Y)、Roll=0。
+    """
     bones = armature_obj.data.bones
-    eye_l_b = bones.get("LeftEye")
-    eye_r_b = bones.get("RightEye")
-    if not eye_l_b and not eye_r_b:
-        return {}
+    if "LeftEye" not in bones and "RightEye" not in bones:
+        return
 
-    up_axis = Vector((0.0, 0.0, 1.0))
-    if eye_l_b and eye_r_b:
-        left_axis = eye_l_b.head_local - eye_r_b.head_local
-        left_axis = (
-            left_axis.normalized()
-            if left_axis.length > 1e-4
-            else Vector((1.0, 0.0, 0.0))
-        )
-    else:
-        left_axis = Vector((1.0, 0.0, 0.0))
-
-    fwd_axis = left_axis.cross(up_axis)
-    fwd_axis = (
-        fwd_axis.normalized() if fwd_axis.length > 1e-4 else Vector((0.0, -1.0, 0.0))
-    )
-    up_axis = fwd_axis.cross(left_axis).normalized()
-
-    rad_v = math.radians(deg_v)
-    rad_h = math.radians(deg_h)
-    rot_map = {
-        "look_up": Matrix.Rotation(-rad_v, 3, left_axis),
-        "look_down": Matrix.Rotation(+rad_v, 3, left_axis),
-        "look_left": Matrix.Rotation(+rad_h, 3, up_axis),
-        "look_right": Matrix.Rotation(-rad_h, 3, up_axis),
-    }
-
-    synthesized = {d: [] for d in missing_dirs}
-    bound_meshes = get_bound_meshes(armature_obj)
     arm_inv = armature_obj.matrix_world.inverted()
+    eye_vertex_centers = {}
 
-    for mesh_obj in bound_meshes:
-        if not mesh_obj.data or not mesh_obj.vertex_groups:
+    for eye_name in ("LeftEye", "RightEye"):
+        pts_arm = []
+        for mesh_obj in bound_meshes:
+            if not mesh_obj.data or not mesh_obj.vertex_groups:
+                continue
+            vg = mesh_obj.vertex_groups.get(eye_name)
+            if not vg:
+                continue
+            vg_idx = vg.index
+            to_arm = arm_inv @ mesh_obj.matrix_world
+            for v in mesh_obj.data.vertices:
+                for g in v.groups:
+                    if g.group == vg_idx and g.weight > 0.1:
+                        pts_arm.append(to_arm @ v.co)
+                        break
+        if pts_arm:
+            center = sum(pts_arm, Vector((0.0, 0.0, 0.0))) / len(pts_arm)
+            eye_vertex_centers[eye_name] = center
+
+    prev_active = bpy.context.view_layer.objects.active
+    prev_mode = armature_obj.mode if prev_active == armature_obj else "OBJECT"
+
+    bpy.context.view_layer.objects.active = armature_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = armature_obj.data.edit_bones
+
+    for eye_name in ("LeftEye", "RightEye"):
+        if eye_name not in eb:
             continue
-        vg_l = mesh_obj.vertex_groups.get("LeftEye")
-        vg_r = mesh_obj.vertex_groups.get("RightEye")
-        idx_l = vg_l.index if vg_l else -1
-        idx_r = vg_r.index if vg_r else -1
-        if idx_l < 0 and idx_r < 0:
-            continue
+        b = eb[eye_name]
+        # 如果眼骨 head 离瞳孔网格表面太近（< 8mm），把旋转枢轴往脑后（+Y）挪到瞳孔后方 18mm 处，防止平面眼旋转脱眶
+        if eye_name in eye_vertex_centers:
+            v_center = eye_vertex_centers[eye_name]
+            # MMD / Blender 标准正前方是 -Y，脑后是 +Y
+            depth_behind_pupil = b.head.y - v_center.y
+            if depth_behind_pupil < 0.008 or depth_behind_pupil > 0.045:
+                b.head.x = v_center.x
+                b.head.z = v_center.z
+                b.head.y = v_center.y + 0.018
 
-        eye_verts = []
-        for v in mesh_obj.data.vertices:
-            wl = 0.0
-            wr = 0.0
-            for g in v.groups:
-                if g.group == idx_l and g.weight > 0.001:
-                    wl = g.weight
-                elif g.group == idx_r and g.weight > 0.001:
-                    wr = g.weight
-            if wl > 0.001 or wr > 0.001:
-                if wl >= wr and eye_l_b is not None:
-                    eye_verts.append((v.index, min(1.0, wl), True))
-                elif eye_r_b is not None:
-                    eye_verts.append((v.index, min(1.0, wr), False))
+        # 强制将眼骨指向正前方 (-Y) 或垂直向上 (+Z) 并清零 Roll，保证 VRM 骨骼空间旋转轴 100% 正交不歪斜
+        b.tail = b.head + Vector((0.0, -0.03, 0.0))
+        b.roll = 0.0
 
-        if not eye_verts:
-            continue
-
-        if not mesh_obj.data.shape_keys:
-            mesh_obj.shape_key_add(name="Basis", from_mix=False)
-        if mesh_obj not in mesh_objs:
-            mesh_objs.append(mesh_obj)
-
-        basis_kb = mesh_obj.data.shape_keys.key_blocks[0]
-        n_verts = len(mesh_obj.data.vertices)
-        basis_flat = np.empty(n_verts * 3, dtype=np.float32)
-        basis_kb.data.foreach_get("co", basis_flat)
-        basis_pts = basis_flat.reshape((n_verts, 3))
-
-        to_arm = arm_inv @ mesh_obj.matrix_world
-        to_mesh = to_arm.inverted()
-
-        # 若眼骨枢轴贴在平面瞳孔上（前向距 < 4mm），自动后移 15mm 作为眼球旋转中心
-        def _safe_eye_pivot(eye_b, is_left_flag):
-            if not eye_b:
-                return Vector((0.0, 0.0, 0.0))
-            depths = [
-                (
-                    (
-                        to_arm
-                        @ Vector(
-                            (
-                                float(basis_pts[vi, 0]),
-                                float(basis_pts[vi, 1]),
-                                float(basis_pts[vi, 2]),
-                            )
-                        )
-                    )
-                    - eye_b.head_local
-                ).dot(fwd_axis)
-                for vi, _, il in eye_verts
-                if il == is_left_flag
-            ]
-            if depths and (sum(depths) / len(depths)) < 0.004:
-                return eye_b.head_local - fwd_axis * 0.015
-            return eye_b.head_local.copy()
-
-        pivot_l = _safe_eye_pivot(eye_l_b, True)
-        pivot_r = _safe_eye_pivot(eye_r_b, False)
-
-        existing_names = {k.name for k in mesh_obj.data.shape_keys.key_blocks}
-        for dir_key in missing_dirs:
-            rot_mat = rot_map[dir_key]
-            sk_name = dir_key
-            idx = 1
-            while sk_name in existing_names:
-                sk_name = f"{dir_key}_{idx}"
-                idx += 1
-            existing_names.add(sk_name)
-
-            kb = mesh_obj.shape_key_add(name=sk_name, from_mix=False)
-            kb.value = 0.0
-
-            pts = basis_pts.copy()
-            for v_idx, w, is_left in eye_verts:
-                p_arm = to_arm @ Vector(
-                    (
-                        float(basis_pts[v_idx, 0]),
-                        float(basis_pts[v_idx, 1]),
-                        float(basis_pts[v_idx, 2]),
-                    )
-                )
-                piv = pivot_l if is_left else pivot_r
-                p_rot = piv + (rot_mat @ (p_arm - piv))
-                p_out = to_mesh @ p_arm.lerp(p_rot, w)
-                pts[v_idx, 0] = p_out.x
-                pts[v_idx, 1] = p_out.y
-                pts[v_idx, 2] = p_out.z
-
-            kb.data.foreach_set("co", pts.reshape(-1))
-            synthesized[dir_key].append((mesh_obj, sk_name))
-
-        mesh_obj.data.update()
-        print(
-            f"   👁️ [视线形态键烘焙] 已从眼骨权重({len(eye_verts)}点)为 [{mesh_obj.name}] 生成 {list(missing_dirs)}"
-        )
-
-    return synthesized
+    bpy.ops.object.mode_set(
+        mode=prev_mode if prev_mode in ("OBJECT", "EDIT", "POSE") else "OBJECT"
+    )
+    if prev_active:
+        bpy.context.view_layer.objects.active = prev_active
 
 
 def configure_vrm_look_at(armature_obj, look_expr_pairs):
-    """完整配置 VRM 1.0 LookAt 与 VRM 0.x 视线参数"""
+    """配置 VRM 1.0 LookAt 与 VRM 0.x 视线参数（彻底杜绝眼球乱飞与双重叠加）"""
     ext = getattr(armature_obj.data, "vrm_addon_extension", None)
     if not ext:
         return
 
-    bones = armature_obj.data.bones
     bound_meshes = get_bound_meshes(armature_obj)
     weighted = collect_weighted_bone_names(armature_obj, bound_meshes=bound_meshes)
 
+    bones = armature_obj.data.bones
     head_b = bones.get("Head")
     eye_l_b = bones.get("LeftEye")
     eye_r_b = bones.get("RightEye")
@@ -348,10 +258,18 @@ def configure_vrm_look_at(armature_obj, look_expr_pairs):
     has_weighted_eyes = bool(has_eye_bones and (w_eye_l > 0 or w_eye_r > 0))
     has_look_exprs = any(bool(p) for p in look_expr_pairs)
 
-    if has_weighted_eyes:
-        look_type = "bone"
-    elif has_look_exprs:
+    # 优先规则：
+    # 1. 如果原模型自带原生视线形态键 (has_look_exprs)，用 expression 模式最稳
+    # 2. 否则如果模型有眼骨权重，规范化眼骨轴向并使用 bone 模式，且严格限制旋转角度在 4~5 度以内
+    if has_look_exprs:
         look_type = "expression"
+    elif has_weighted_eyes:
+        normalize_eye_bones_orientation(armature_obj, bound_meshes)
+        bones = armature_obj.data.bones
+        head_b = bones.get("Head")
+        eye_l_b = bones.get("LeftEye")
+        eye_r_b = bones.get("RightEye")
+        look_type = "bone"
     else:
         look_type = "bone"
 
@@ -375,19 +293,30 @@ def configure_vrm_look_at(armature_obj, look_expr_pairs):
                 float(off_vec.z),
             )
 
-        out_scale = 10.0 if look_type == "bone" else 1.0
-        for rm_name in (
-            "range_map_horizontal_inner",
-            "range_map_horizontal_outer",
-            "range_map_vertical_down",
-            "range_map_vertical_up",
-        ):
+        # 关键修复：二次元平面眼在 bone 模式下绝对不能给 10 度！
+        # 水平控制在 5 度，上下控制在 3.5 度，眼神自然灵动且绝不穿模乱飞
+        if look_type == "bone":
+            scale_map = {
+                "range_map_horizontal_inner": (45.0, 5.0),
+                "range_map_horizontal_outer": (45.0, 5.0),
+                "range_map_vertical_down": (45.0, 3.5),
+                "range_map_vertical_up": (45.0, 3.5),
+            }
+        else:
+            scale_map = {
+                "range_map_horizontal_inner": (45.0, 1.0),
+                "range_map_horizontal_outer": (45.0, 1.0),
+                "range_map_vertical_down": (45.0, 1.0),
+                "range_map_vertical_up": (45.0, 1.0),
+            }
+
+        for rm_name, (in_max, out_sc) in scale_map.items():
             rm = getattr(look_at, rm_name, None)
             if rm is not None:
                 if hasattr(rm, "input_max_value"):
-                    rm.input_max_value = 90.0
+                    rm.input_max_value = in_max
                 if hasattr(rm, "output_scale"):
-                    rm.output_scale = out_scale
+                    rm.output_scale = out_sc
 
     fp0 = getattr(ext.vrm0, "first_person", None) if hasattr(ext, "vrm0") else None
     if fp0 is not None:
@@ -408,12 +337,26 @@ def configure_vrm_look_at(armature_obj, look_expr_pairs):
                 float(off_vec.y),
                 float(off_vec.z),
             )
+        # VRM 0.x 同样限制眼骨旋转度数
+        if look_type == "bone":
+            for curve_name, max_deg in (
+                ("look_at_horizontal_inner", 5.0),
+                ("look_at_horizontal_outer", 5.0),
+                ("look_at_vertical_down", 3.5),
+                ("look_at_vertical_up", 3.5),
+            ):
+                curve = getattr(fp0, curve_name, None)
+                if curve is not None:
+                    if hasattr(curve, "x_range"):
+                        curve.x_range = 45.0
+                    if hasattr(curve, "y_range"):
+                        curve.y_range = max_deg
 
     print(
         f"   👀 [LookAt 绑定] mode={look_type} | "
         f"眼骨=({eye_l_b.name if eye_l_b else 'None'}[{w_eye_l}v], "
         f"{eye_r_b.name if eye_r_b else 'None'}[{w_eye_r}v]) | "
-        f"视线形态键={sum(1 for p in look_expr_pairs if p)}/4 | "
+        f"原生视线形态键={sum(1 for p in look_expr_pairs if p)}/4 | "
         f"offset=({off_vec.x:.3f}, {off_vec.y:.3f}, {off_vec.z:.3f})"
     )
 
@@ -658,6 +601,7 @@ def run(bind_expressions: bool = True):
             prefer_first_per_mesh=True,
         )
 
+        # 只匹配模型真正自带的原生视线形态键，绝不人工伪造烘焙！（否则与眼骨双重叠加必乱晃）
         look_excl = (
             "blink",
             "wink",
@@ -686,9 +630,6 @@ def run(bind_expressions: bool = True):
                 "視線上",
                 "视线上",
                 "瞳上",
-                "上向き",
-                "上見",
-                "上看",
             ),
             substrings=(
                 "look_up",
@@ -697,7 +638,6 @@ def run(bind_expressions: bool = True):
                 "Eye_Up",
                 "視線上",
                 "视线上",
-                "上向き",
                 "目上",
             ),
             exclude_substrings=look_excl,
@@ -717,9 +657,6 @@ def run(bind_expressions: bool = True):
                 "視線下",
                 "视线下",
                 "瞳下",
-                "下向き",
-                "下見",
-                "下看",
             ),
             substrings=(
                 "look_down",
@@ -728,7 +665,6 @@ def run(bind_expressions: bool = True):
                 "Eye_Down",
                 "視線下",
                 "视线下",
-                "下向き",
                 "目下",
             ),
             exclude_substrings=look_excl,
@@ -747,9 +683,6 @@ def run(bind_expressions: bool = True):
                 "視線左",
                 "视线左",
                 "瞳左",
-                "左向き",
-                "左見",
-                "左看",
             ),
             substrings=(
                 "look_left",
@@ -758,7 +691,6 @@ def run(bind_expressions: bool = True):
                 "Eye_Left",
                 "視線左",
                 "视线左",
-                "左向き",
                 "目左",
             ),
             exclude_substrings=look_excl,
@@ -777,9 +709,6 @@ def run(bind_expressions: bool = True):
                 "視線右",
                 "视线右",
                 "瞳右",
-                "右向き",
-                "右見",
-                "右看",
             ),
             substrings=(
                 "look_right",
@@ -788,32 +717,20 @@ def run(bind_expressions: bool = True):
                 "Eye_Right",
                 "視線右",
                 "视线右",
-                "右向き",
                 "目右",
             ),
             exclude_substrings=look_excl,
             prefer_first_per_mesh=True,
         )
 
-        # 若模型只有眼骨、没有自带视线形态键，则由眼骨旋转自动烘焙 look_up/down/left/right 形态键
-        missing_look_dirs = []
-        if not look_up_pairs:
-            missing_look_dirs.append("look_up")
-        if not look_down_pairs:
-            missing_look_dirs.append("look_down")
-        if not look_left_pairs:
-            missing_look_dirs.append("look_left")
-        if not look_right_pairs:
-            missing_look_dirs.append("look_right")
-
-        if missing_look_dirs:
-            synth = synthesize_look_shape_keys_from_eye_bones(
-                armature_obj, mesh_objs, missing_look_dirs
-            )
-            look_up_pairs = look_up_pairs or synth.get("look_up", [])
-            look_down_pairs = look_down_pairs or synth.get("look_down", [])
-            look_left_pairs = look_left_pairs or synth.get("look_left", [])
-            look_right_pairs = look_right_pairs or synth.get("look_right", [])
+        # 如果 4 个方向不全，干脆全走眼骨驱动，防止半残形态键导致单边斜视
+        if not (
+            look_up_pairs and look_down_pairs and look_left_pairs and look_right_pairs
+        ):
+            look_up_pairs = []
+            look_down_pairs = []
+            look_left_pairs = []
+            look_right_pairs = []
 
         joy_pairs = match_keys_in_meshes(
             mesh_objs,
