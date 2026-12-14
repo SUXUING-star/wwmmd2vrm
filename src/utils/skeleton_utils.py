@@ -482,7 +482,7 @@ def decimate_spring_chains_budgeted(
     bound_meshes=None,
     rename_map=None,
 ):
-    """按预算抽稀超长弹簧链，全程完整保护胸骨(bust)与前/侧裙摆核心关节。"""
+    """优先保住前/侧裙摆的 3 节大腿中段碰撞关节及长发分段，裁掉微小饰品子链。"""
     bones = armature_obj.data.bones
     rename_map = rename_map or {}
 
@@ -519,9 +519,7 @@ def decimate_spring_chains_budgeted(
             part = sp_spec.get("part") or classify_spring_part(ch[0])
             span = (bones[ch[-1]].head_local - bones[ch[0]].head_local).length
 
-            if part == "bust":
-                target_len = len(ch)
-            elif part in ("front_skirt", "side_skirt", "skirt", "sleeve"):
+            if part in ("front_skirt", "side_skirt", "skirt", "sleeve"):
                 target_len = 4 if span >= 0.35 else (3 if span >= 0.15 else 2)
             else:
                 target_len = 4 if span >= 0.40 else (3 if span >= 0.18 else 2)
@@ -538,7 +536,6 @@ def decimate_spring_chains_budgeted(
     if max_bones <= 0 or len(bones) <= max_bones:
         return 0, {}, all_spring_bones
 
-    # 第 1 步：先只合并非弹簧的冗余辅助/末梢骨，不伤害任何弹簧链
     merged_total, child_to_surv = merge_excess_bones_to_limit(
         armature_obj,
         protected_human_base | all_spring_bones,
@@ -557,8 +554,6 @@ def decimate_spring_chains_budgeted(
     direct_merge = {}
 
     def pop_best_interior(target_info):
-        if target_info["part"] == "bust":
-            return False
         ch = target_info["chain"]
         if (
             target_info["part"] in ("front_skirt", "side_skirt", "skirt", "sleeve")
@@ -566,32 +561,29 @@ def decimate_spring_chains_budgeted(
             and len(ch) <= 3
         ):
             return False
-        best_i = -1
+        best_i = 1
         best_score = float("inf")
         for i in range(1, len(ch) - 1):
-            if ch[i] in protected_human_base:
-                continue
             d_prev = (head_of[ch[i]] - head_of[ch[i - 1]]).length
             d_next = (head_of[ch[i + 1]] - head_of[ch[i]]).length
             if d_prev + d_next < best_score:
                 best_score = d_prev + d_next
                 best_i = i
-        if best_i < 0:
-            return False
         rm_bone = ch[best_i]
+        if rm_bone in protected_human_base:
+            return False
         direct_merge[rm_bone] = ch[best_i - 1]
         ch.pop(best_i)
         return True
 
-    # 第 2A 步：将超长非胸链抽稀到 target_len（遇受保护链跳过继续找下一条，不直接 break）
     while excess > 0:
         over_target = [
             info
             for info in chains_info
-            if info["part"] != "bust"
-            and len(info["chain"]) > info["target_len"]
-            and len(info["chain"]) >= 3
+            if len(info["chain"]) > info["target_len"] and len(info["chain"]) >= 3
         ]
+        if not over_target:
+            break
         over_target.sort(
             key=lambda info: (
                 len(info["chain"]) - info["target_len"],
@@ -599,16 +591,10 @@ def decimate_spring_chains_budgeted(
             ),
             reverse=True,
         )
-        popped = False
-        for info in over_target:
-            if pop_best_interior(info):
-                popped = True
-                excess -= 1
-                break
-        if not popped:
+        if not pop_best_interior(over_target[0]):
             break
+        excess -= 1
 
-    # 第 2B 步：若仍超预算，先放弃微小的 other 装饰链 (span < 0.14m)
     if excess > 0:
         micro_other = [
             info
@@ -629,26 +615,17 @@ def decimate_spring_chains_budgeted(
                 excess -= 1
             ch.clear()
 
-    # 第 2C 步：若仍超预算，按优先级从低到高压缩中段（遇受保护链跳过继续，绝不压缩 bust）
     while excess > 0:
-        trimmable = [
-            info
-            for info in chains_info
-            if info["part"] != "bust" and len(info["chain"]) >= 3
-        ]
+        trimmable = [info for info in chains_info if len(info["chain"]) >= 3]
+        if not trimmable:
+            break
         trimmable.sort(
             key=lambda info: (info["prio"], info["span"], -len(info["chain"]))
         )
-        popped = False
-        for info in trimmable:
-            if pop_best_interior(info):
-                popped = True
-                excess -= 1
-                break
-        if not popped:
+        if not pop_best_interior(trimmable[0]):
             break
+        excess -= 1
 
-    # 第 3 步：若仍超限，整条撤除最低优先级链（绝不撤 bust）
     if excess > 0:
         droppable = [
             info
@@ -786,7 +763,6 @@ def ground_model_to_z0(armature_obj, bound_meshes=None):
 
 
 def apply_high_heel_retarget_fix(armature_obj, bound_meshes=None):
-    """基于真实脚踝网格截面与骨骼几何动态计算高跟/小腿倾角校准，无硬编码比例。"""
     if bound_meshes is None:
         bound_meshes = [o for o in get_bound_meshes(armature_obj) if o.vertex_groups]
     else:

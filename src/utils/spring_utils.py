@@ -96,7 +96,6 @@ BUST_KEYWORDS = (
     "mune",
     "乳",
     "おっぱい",
-    "オッパイ",
 )
 
 _BUST_DECOR_EXCLUSIONS = (
@@ -146,8 +145,6 @@ _BUST_DECOR_EXCLUSIONS = (
     "adjust",
     "ctrl",
     "control",
-    "口",
-    "neckline",
 )
 
 
@@ -751,7 +748,7 @@ def collect_linear_chains(roots, physics_bones):
         is_b_bust = is_bust_bone_name(b.name)
         all_phys_children = [ch for ch in b.children if ch.name in physics_bones]
 
-        # 胸骨只延续胸骨子骨，挂在胸上的飘带/饰品骨独立拆链
+        # 胸骨只延续胸骨子骨，挂在胸上的非胸飘带/饰品独立拆链
         if is_b_bust:
             phys_children = [
                 ch for ch in all_phys_children if is_bust_bone_name(ch.name)
@@ -763,7 +760,7 @@ def collect_linear_chains(roots, physics_bones):
             phys_children = all_phys_children
             detached_children = []
 
-        # 仅对胸部/胸部调整容器骨（下面分出 >=2 条胸骨子链）跳过总根，绝不吞掉普通饰品/飘带分叉根骨
+        # 胸部总父骨（下面分出 >=2 条胸骨子链）跳过自身，保证左右胸对称独立成链
         bust_child_cnt = sum(
             1 for ch in all_phys_children if is_bust_bone_name(ch.name)
         )
@@ -927,7 +924,6 @@ def probe_bone_collider_basis(col, armature_obj, bone_name, is_capsule, cache):
 
 
 def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=True):
-    """Rest Pose 坐标重置与鞋底精准接地"""
     if not armature_obj or armature_obj.type != "ARMATURE":
         return 0.0
 
