@@ -1,6 +1,6 @@
 import math
 
-# 【锚点主导 + 窄幅运动学微调】VRM 1.0 标准柔顺配置表
+# 【物理目标表】VRM 1.0 各部位期望动力学指标（保留原版目标配置）
 MOTION_TARGETS = {
     "bust": {
         "k_base": 1.4,
@@ -116,6 +116,9 @@ MOTION_TARGETS = {
     },
 }
 
+_DT_60 = 1.0 / 60.0
+_DT_30 = 1.0 / 30.0
+
 
 def _v_add(a, b):
     return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
@@ -180,6 +183,17 @@ def _rest_axis_for_part(part: str):
     return _v_norm((0.0, -0.22, -0.975))
 
 
+def _alpha_crit(d: float) -> float:
+    """VRM 1.0 球面投影 Verlet 方程 θ_{n+1} = ((2-d)θ_n - (1-d)θ_{n-1})/(1+α) 的精确临界阻尼点。"""
+    d_safe = max(0.05, min(0.95, d))
+    return (d_safe * d_safe) / (4.0 * (1.0 - d_safe))
+
+
+def _alpha_max_30fps(d: float) -> float:
+    """30fps 下单帧振荡相角 φ_30 <= 45° 的精确解析上界：α_crit(d) + 0.5。"""
+    return _alpha_crit(d) + 0.5
+
+
 def _simulate_verlet_chain(
     seg_lens,
     params,
@@ -191,7 +205,7 @@ def _simulate_verlet_chain(
     init_angle_rad=0.0,
     gravity_enabled=True,
 ):
-    """严格复现 VRMC_springBone-1.0 运行时多关节 Verlet 动力学积分。"""
+    """严格复现 VRMC_springBone-1.0 运行时多关节 Verlet 动力学积分，并追踪逐关节翻转/大角偏折。"""
     m = len(seg_lens)
     grav_dir = (0.0, 0.0, -1.0)
 
@@ -213,6 +227,9 @@ def _simulate_verlet_chain(
         h = t
 
     tip_vecs = []
+    any_joint_flip = False
+    min_rest_dot = 1.0
+
     for step in range(1, steps + 1):
         t_now = step * dt
         h = root_pos_fn(t_now)
@@ -227,13 +244,20 @@ def _simulate_verlet_chain(
                 if i == 0
                 else _rotate_from_to(rest_dir, parent_from, parent_to)
             )
+            prev_dir = _v_norm(_v_sub(curr_tails[i], h))
             inertia = _v_mul(_v_sub(curr_tails[i], prev_tails[i]), 1.0 - d_i)
             stiff_vec = _v_mul(local_rest, dt * k_i)
             ext_vec = _v_mul(grav_dir, dt * g_i) if gravity_enabled else (0.0, 0.0, 0.0)
             nxt = _v_add(curr_tails[i], _v_add(inertia, _v_add(stiff_vec, ext_vec)))
             dir_now = _v_norm(_v_sub(nxt, h))
-            nxt_constrained = _v_add(h, _v_mul(dir_now, l_i))
 
+            if _v_dot(prev_dir, dir_now) < 0.0:
+                any_joint_flip = True
+            rest_dot = _v_dot(local_rest, dir_now)
+            if rest_dot < min_rest_dot:
+                min_rest_dot = rest_dot
+
+            nxt_constrained = _v_add(h, _v_mul(dir_now, l_i))
             prev_tails[i] = curr_tails[i]
             curr_tails[i] = nxt_constrained
             parent_from = rest_dir
@@ -241,7 +265,8 @@ def _simulate_verlet_chain(
             h = nxt_constrained
 
         tip_vecs.append(_v_sub(curr_tails[-1], root_pos_fn(t_now)))
-    return tip_vecs
+
+    return tip_vecs, any_joint_flip, min_rest_dot
 
 
 def _signed_angle_in_plane(vec, rest_dir, perp_dir):
@@ -254,12 +279,11 @@ def _evaluate_chain_motion(part, seg_lens, params):
     sag_perp = _v_norm(_v_cross(lat_dir, rest_dir))
 
     theta_0 = math.radians(20.0)
-    dt60 = 1.0 / 60.0
-    vecs_rel = _simulate_verlet_chain(
+    vecs_rel, flip_60, min_dot_60 = _simulate_verlet_chain(
         seg_lens,
         params,
         rest_dir,
-        dt60,
+        _DT_60,
         steps=54,
         root_pos_fn=lambda t: (0.0, 0.0, 0.0),
         init_deflect_dir=lat_dir,
@@ -275,14 +299,13 @@ def _evaluate_chain_motion(part, seg_lens, params):
     for idx, a in enumerate(angles60):
         if abs(a) > thresh:
             last_over = idx
-    settle_time = (last_over + 1) * dt60 if last_over >= 0 else 0.0
+    settle_time = (last_over + 1) * _DT_60 if last_over >= 0 else 0.0
 
-    dt30 = 1.0 / 30.0
-    vecs_30 = _simulate_verlet_chain(
+    vecs_30, flip_30, min_dot_30 = _simulate_verlet_chain(
         seg_lens,
         params,
         rest_dir,
-        dt30,
+        _DT_30,
         steps=20,
         root_pos_fn=lambda t: (0.0, 0.0, 0.0),
         init_deflect_dir=lat_dir,
@@ -293,17 +316,13 @@ def _evaluate_chain_motion(part, seg_lens, params):
     sign_flips = sum(
         1 for i in range(1, len(angles30)) if angles30[i] * angles30[i - 1] < 0.0
     )
-    stable_30fps = max(abs(a) for a in angles30[2:]) <= 1.08 * theta_0 and not (
-        sign_flips >= len(angles30) - 3
-        and max(abs(a) for a in angles30[6:]) > 0.15 * theta_0
-    )
 
     v_walk = 1.0
-    vecs_walk = _simulate_verlet_chain(
+    vecs_walk, flip_walk, min_dot_walk = _simulate_verlet_chain(
         seg_lens,
         params,
         rest_dir,
-        dt60,
+        _DT_60,
         steps=36,
         root_pos_fn=lambda t: (
             0.0,
@@ -312,11 +331,11 @@ def _evaluate_chain_motion(part, seg_lens, params):
         ),
         gravity_enabled=True,
     )
-    vecs_rest = _simulate_verlet_chain(
+    vecs_rest, _, _ = _simulate_verlet_chain(
         seg_lens,
         params,
         rest_dir,
-        dt60,
+        _DT_60,
         steps=30,
         root_pos_fn=lambda t: (0.0, 0.0, 0.0),
         gravity_enabled=True,
@@ -329,11 +348,11 @@ def _evaluate_chain_motion(part, seg_lens, params):
 
     freq_sway = 1.8
     amp_sway = 0.45 / (2.0 * math.pi * freq_sway)
-    vecs_sway = _simulate_verlet_chain(
+    vecs_sway, flip_sway, min_dot_sway = _simulate_verlet_chain(
         seg_lens,
         params,
         rest_dir,
-        dt60,
+        _DT_60,
         steps=54,
         root_pos_fn=lambda t: (
             amp_sway * math.sin(2.0 * math.pi * freq_sway * t),
@@ -349,6 +368,20 @@ def _evaluate_chain_motion(part, seg_lens, params):
 
     sag_deg = abs(math.degrees(_signed_angle_in_plane(rest_eq, rest_dir, sag_perp)))
 
+    # 任何单节不得单帧反向翻转，也不得偏折超过 110°（避开 setFromUnitVectors 180° 奇异绕轴打转区）
+    min_rest_dot_all = min(min_dot_60, min_dot_30, min_dot_walk, min_dot_sway)
+    no_joint_singularity = not (
+        flip_60 or flip_30 or flip_walk or flip_sway
+    ) and min_rest_dot_all > math.cos(math.radians(110.0))
+    stable_30fps = (
+        no_joint_singularity
+        and max(abs(a) for a in angles30[2:]) <= 1.08 * theta_0
+        and not (
+            sign_flips >= len(angles30) - 3
+            and max(abs(a) for a in angles30[6:]) > 0.15 * theta_0
+        )
+    )
+
     return {
         "overshoot": overshoot,
         "settle_time": settle_time,
@@ -359,27 +392,13 @@ def _evaluate_chain_motion(part, seg_lens, params):
     }
 
 
-def _compute_chain_anchors(target, seg_lens, sp_norm):
-    """第一步：根据部位与骨段数，直接算出清晰、可预期的刚度/阻尼基准锚点。"""
+def _build_chain_params(seg_lens, alpha_center, d_center, g_ratio, target, k_cap):
+    """由无量纲角刚度 α 与阻尼 d 映射各骨节的 (k_i, d_i, g_i)，保证全链角动力学一致且不越界。"""
     m = len(seg_lens)
-    seg_scale = min(1.75, 1.0 + 0.13 * max(0, m - 3))
-    sp_boost = 0.96 + 0.08 * sp_norm
-
-    k_anchor = target["k_base"] * seg_scale * sp_boost
-    d_anchor = min(0.45, target["d_base"] + min(0.05, 0.01 * max(0, m - 3)))
-    g_lo, g_hi = target["g_range"]
-    g_anchor = 0.5 * (g_lo + g_hi)
-    return k_anchor, d_anchor, g_anchor
-
-
-def _build_chain_params(seg_lens, k_center, d_center, g_center, target, k_cap):
-    """围绕整链刚度/阻尼中心值，生成根硬尾柔的自然平滑梯度。"""
-    m = len(seg_lens)
-    mean_l = sum(seg_lens) / max(1, m)
     denom = max(1, m - 1)
     taper_k = target["taper_k"]
     taper_d = target["taper_d"]
-    g_lo, g_hi = target["g_range"]
+    _, g_hi = target["g_range"]
 
     grad_mean = 1.0 - 0.5 * (1.0 - taper_k) if m > 1 else 1.0
     d_grad_mean = 1.0 + 0.5 * (taper_d - 1.0) if m > 1 else 1.0
@@ -390,13 +409,11 @@ def _build_chain_params(seg_lens, k_center, d_center, g_center, target, k_cap):
         grad_k = (1.0 - (1.0 - taper_k) * t) / grad_mean
         grad_d = (1.0 + (taper_d - 1.0) * t) / d_grad_mean
 
-        len_ratio = max(0.65, min(1.35, l_i / max(1e-4, mean_l)))
-        len_mod = 0.88 + 0.12 * len_ratio
-
-        k_i = min(k_cap, max(0.30, k_center * grad_k * len_mod))
-        d_i = min(0.50, max(0.20, d_center * grad_d))
-        # 🔑 强锁定重力在 g_range (g_lo, g_hi) 内部
-        g_i = max(g_lo, min(g_hi, g_center * (0.85 + 0.15 * len_ratio)))
+        d_i = min(0.85, max(0.30, d_center * grad_d))
+        # 每节严格落在 30fps 解析稳定上界 α_max(d_i) 内，再由 k_i = α_i * l_i / dt_60 还原
+        alpha_i = min(_alpha_max_30fps(d_i), max(0.05, alpha_center * grad_k))
+        k_i = min(k_cap, max(0.05, (alpha_i * l_i) / _DT_60))
+        g_i = max(0.0, min(g_hi, g_ratio * k_i))
         out.append((k_i, d_i, g_i))
     return out
 
@@ -404,82 +421,91 @@ def _build_chain_params(seg_lens, k_center, d_center, g_center, target, k_cap):
 _SOLVER_CACHE = {}
 
 
-def solve_chain_spring_params(part: str, seg_lens, sp_norm=0.35, k_cap=8.0):
-    """锚点定小区间 + 5x5 Verlet 运动学确定性微调。"""
+def solve_chain_spring_params(part: str, seg_lens, sp_norm=0.35, k_cap=4.0):
+    """在真实 VRM Verlet 特征根稳定域 (α, d) 内求解满足目标动力学曲线的最优链参数。"""
     seg_lens = [max(0.01, float(l)) for l in seg_lens] or [0.05]
     part_key = part if part in MOTION_TARGETS else "other"
     cache_key = (
         part_key,
         tuple(round(l, 3) for l in seg_lens),
         round(float(sp_norm), 2),
+        round(float(k_cap), 2),
     )
     if cache_key in _SOLVER_CACHE:
         return _SOLVER_CACHE[cache_key]
 
     tgt = MOTION_TARGETS[part_key]
+    m = len(seg_lens)
     mp_min, mp_max = tgt["overshoot"]
     t95_min, t95_max = tgt["settle_time"]
     mp_mid = 0.5 * (mp_min + mp_max)
     t95_mid = 0.5 * (t95_min + t95_max)
 
-    k_anchor, d_anchor, g_anchor = _compute_chain_anchors(tgt, seg_lens, sp_norm)
-    k_flex = tgt["k_flex"]
-    d_flex = tgt["d_flex"]
+    # 阻尼搜索区间尊重 d_base，并允许长多节链向高阻尼域扩展（不再被 0.45/0.50 锁死）
+    d_lo = max(0.35, tgt["d_base"] - 0.08)
+    d_hi = min(0.82, tgt["d_base"] + 0.12 + min(0.16, 0.015 * max(0, m - 3)))
+    d_cands = [d_lo + (d_hi - d_lo) * (idx / 4.0) for idx in range(5)]
 
-    k_cands = [k_anchor * (1.0 + f * k_flex) for f in (-1.0, -0.5, 0.0, 0.5, 1.0)]
-    d_cands = [
-        max(0.22, min(0.48, d_anchor + f * d_flex)) for f in (-1.0, -0.5, 0.0, 0.5, 1.0)
-    ]
-
-    best_score = float("inf")
-    best_pair = (k_anchor, d_anchor)
-
-    for k_try in k_cands:
-        for d_try in d_cands:
-            params = _build_chain_params(seg_lens, k_try, d_try, g_anchor, tgt, k_cap)
-            m = _evaluate_chain_motion(part_key, seg_lens, params)
-
-            stab_pen = 0.0 if m["stable_30fps"] else 1000.0
-            walk_pen = max(0.0, m["walk_deg"] - tgt["max_walk_deg"]) * 2.5
-            sway_pen = max(0.0, m["sway_deg"] - tgt["max_sway_deg"]) * 3.5
-            mp_pen = (
-                max(0.0, mp_min - m["overshoot"]) * 35.0
-                + max(0.0, m["overshoot"] - mp_max) * 35.0
-                + abs(m["overshoot"] - mp_mid) * 5.0
-            )
-            t95_pen = (
-                max(0.0, t95_min - m["settle_time"]) * 20.0
-                + max(0.0, m["settle_time"] - t95_max) * 20.0
-                + abs(m["settle_time"] - t95_mid) * 3.0
-            )
-            anchor_pen = (
-                abs(k_try - k_anchor) / max(0.1, k_anchor) * 4.0
-                + abs(d_try - d_anchor) * 15.0
-            )
-            score = stab_pen + walk_pen + sway_pen + mp_pen + t95_pen + anchor_pen
-
-            if score < best_score:
-                best_score = score
-                best_pair = (k_try, d_try)
-
-    k_opt, d_opt = best_pair
-
-    g_lo, g_hi = tgt["g_range"]
-    g_opt = g_anchor
-    target_sag = tgt["sag_deg"]
-    dt = 1.0 / 60.0
+    # 初始重力比例按目标垂角估算（tan(sag_deg) / sin(rest_tilt)）
     rest_dir = _rest_axis_for_part(part_key)
     lat_dir = (1.0, 0.0, 0.0)
     sag_perp = _v_norm(_v_cross(lat_dir, rest_dir))
+    rest_horiz = max(0.20, math.hypot(rest_dir[0], rest_dir[1]))
+    g_ratio_init = math.tan(math.radians(tgt["sag_deg"])) / rest_horiz
 
-    for _ in range(5):
-        g_mid = 0.5 * (g_lo + g_hi)
-        p_test = _build_chain_params(seg_lens, k_opt, d_opt, g_mid, tgt, k_cap)
-        vecs_eq = _simulate_verlet_chain(
+    best_score = float("inf")
+    best_pair = (_alpha_crit(tgt["d_base"]) + 0.25, tgt["d_base"])
+
+    for d_try in d_cands:
+        a_crit = _alpha_crit(d_try)
+        a_max = _alpha_max_30fps(d_try)
+        # 在 [0.85 * α_crit(d), α_max(d)] 解析稳定域内均匀采样 6 个角刚度候选
+        a_lo = max(0.08, 0.85 * a_crit)
+        alpha_cands = [a_lo + (a_max - a_lo) * (idx / 5.0) for idx in range(6)]
+
+        for a_try in alpha_cands:
+            params = _build_chain_params(
+                seg_lens, a_try, d_try, g_ratio_init, tgt, k_cap
+            )
+            metrics = _evaluate_chain_motion(part_key, seg_lens, params)
+
+            stab_pen = 0.0 if metrics["stable_30fps"] else 1000.0
+            walk_pen = max(0.0, metrics["walk_deg"] - tgt["max_walk_deg"]) * 2.5
+            sway_pen = max(0.0, metrics["sway_deg"] - tgt["max_sway_deg"]) * 3.5
+            mp_pen = (
+                max(0.0, mp_min - metrics["overshoot"]) * 35.0
+                + max(0.0, metrics["overshoot"] - mp_max) * 35.0
+                + abs(metrics["overshoot"] - mp_mid) * 5.0
+            )
+            t95_pen = (
+                max(0.0, t95_min - metrics["settle_time"]) * 20.0
+                + max(0.0, metrics["settle_time"] - t95_max) * 20.0
+                + abs(metrics["settle_time"] - t95_mid) * 3.0
+            )
+            # 轻度偏好贴近部位基础阻尼，避免无谓过阻尼变僵
+            d_bias = abs(d_try - tgt["d_base"]) * 4.0
+            score = stab_pen + walk_pen + sway_pen + mp_pen + t95_pen + d_bias
+
+            if score < best_score:
+                best_score = score
+                best_pair = (a_try, d_try)
+
+    alpha_opt, d_opt = best_pair
+
+    # 二分求解重力比例 g_ratio，使静息垂角贴合目标 sag_deg
+    g_r_lo = 0.0
+    g_r_hi = max(0.25, g_ratio_init * 4.0)
+    g_r_opt = g_ratio_init
+    target_sag = tgt["sag_deg"]
+
+    for _ in range(6):
+        g_r_mid = 0.5 * (g_r_lo + g_r_hi)
+        p_test = _build_chain_params(seg_lens, alpha_opt, d_opt, g_r_mid, tgt, k_cap)
+        vecs_eq, _, _ = _simulate_verlet_chain(
             seg_lens,
             p_test,
             rest_dir,
-            dt,
+            _DT_60,
             steps=30,
             root_pos_fn=lambda t: (0.0, 0.0, 0.0),
             gravity_enabled=True,
@@ -487,15 +513,15 @@ def solve_chain_spring_params(part: str, seg_lens, sp_norm=0.35, k_cap=8.0):
         sag_now = abs(
             math.degrees(_signed_angle_in_plane(vecs_eq[-1], rest_dir, sag_perp))
         )
-        g_opt = g_mid
+        g_r_opt = g_r_mid
         if abs(sag_now - target_sag) < 0.25:
             break
         if sag_now < target_sag:
-            g_lo = g_mid
+            g_r_lo = g_r_mid
         else:
-            g_hi = g_mid
+            g_r_hi = g_r_mid
 
-    final_params = _build_chain_params(seg_lens, k_opt, d_opt, g_opt, tgt, k_cap)
+    final_params = _build_chain_params(seg_lens, alpha_opt, d_opt, g_r_opt, tgt, k_cap)
     final_metrics = _evaluate_chain_motion(part_key, seg_lens, final_params)
     joint_params = list(final_params) + [final_params[-1]]
 
