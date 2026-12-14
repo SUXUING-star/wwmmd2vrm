@@ -304,7 +304,7 @@ def merge_bone_pairs_to_parent(armature_obj, child_to_parent, bound_meshes=None)
     if bound_meshes is None:
         bound_meshes = get_bound_meshes(armature_obj)
     for mesh_obj in bound_meshes:
-        ensure_object_mode(mesh_obj)  # <--- 新增：确保网格不在编辑模式
+        ensure_object_mode(mesh_obj)
         vgs = mesh_obj.vertex_groups
         if not vgs:
             continue
@@ -482,7 +482,7 @@ def decimate_spring_chains_budgeted(
     bound_meshes=None,
     rename_map=None,
 ):
-    """优先保住前/侧裙摆的 3 节大腿中段碰撞关节及长发分段，裁掉微小饰品子链。"""
+    """按预算抽稀超长弹簧链，全程完整保护胸骨(bust)与前/侧裙摆核心关节。"""
     bones = armature_obj.data.bones
     rename_map = rename_map or {}
 
@@ -519,9 +519,9 @@ def decimate_spring_chains_budgeted(
             part = sp_spec.get("part") or classify_spring_part(ch[0])
             span = (bones[ch[-1]].head_local - bones[ch[0]].head_local).length
 
-            # 🔑 关键修复：裙子与手臂飘带如果总长 > 250mm，必须保留至少 3~4 节关节！
-            # 杜绝裁减成 450mm 单节硬木棍
-            if part in ("front_skirt", "side_skirt", "skirt", "sleeve"):
+            if part == "bust":
+                target_len = len(ch)
+            elif part in ("front_skirt", "side_skirt", "skirt", "sleeve"):
                 target_len = 4 if span >= 0.35 else (3 if span >= 0.15 else 2)
             else:
                 target_len = 4 if span >= 0.40 else (3 if span >= 0.18 else 2)
@@ -557,8 +557,10 @@ def decimate_spring_chains_budgeted(
     direct_merge = {}
 
     def pop_best_interior(target_info):
+        # 绝不抽稀胸骨中段，保持左右对称完整
+        if target_info["part"] == "bust":
+            return False
         ch = target_info["chain"]
-        # 🔑 裙子与手臂飘带长链（>200mm）至少保留 3 节关节，不许再拆
         if (
             target_info["part"] in ("front_skirt", "side_skirt", "skirt", "sleeve")
             and target_info["span"] > 0.20
@@ -580,12 +582,14 @@ def decimate_spring_chains_budgeted(
         ch.pop(best_i)
         return True
 
-    # 第 2A 步：将所有超长链抽稀到 target_len（保住前裙3节与长发3~4节）
+    # 第 2A 步：将所有超长非胸链抽稀到 target_len
     while excess > 0:
         over_target = [
             info
             for info in chains_info
-            if len(info["chain"]) > info["target_len"] and len(info["chain"]) >= 3
+            if info["part"] != "bust"
+            and len(info["chain"]) > info["target_len"]
+            and len(info["chain"]) >= 3
         ]
         if not over_target:
             break
@@ -600,7 +604,7 @@ def decimate_spring_chains_budgeted(
             break
         excess -= 1
 
-    # 第 2B 步：若仍超预算，先放弃微小的 other 装饰链 (span < 0.14m)，释放名额保住前裙大腿中段节点
+    # 第 2B 步：若仍超预算，先放弃微小的 other 装饰链 (span < 0.14m)
     if excess > 0:
         micro_other = [
             info
@@ -621,9 +625,13 @@ def decimate_spring_chains_budgeted(
                 excess -= 1
             ch.clear()
 
-    # 第 2C 步：若仍超预算，按优先级从低到高压缩中段（后裙/短发先压，前裙/袖子最后压）
+    # 第 2C 步：若仍超预算，按优先级从低到高压缩中段（绝不压缩 bust）
     while excess > 0:
-        trimmable = [info for info in chains_info if len(info["chain"]) >= 3]
+        trimmable = [
+            info
+            for info in chains_info
+            if info["part"] != "bust" and len(info["chain"]) >= 3
+        ]
         if not trimmable:
             break
         trimmable.sort(

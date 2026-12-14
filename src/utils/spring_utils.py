@@ -96,6 +96,7 @@ BUST_KEYWORDS = (
     "mune",
     "乳",
     "おっぱい",
+    "オッパイ",
 )
 
 _BUST_DECOR_EXCLUSIONS = (
@@ -138,6 +139,15 @@ _BUST_DECOR_EXCLUSIONS = (
     "gem",
     "skirt",
     "sleeve",
+    "調整",
+    "调整",
+    "制御",
+    "控制",
+    "adjust",
+    "ctrl",
+    "control",
+    "口",
+    "neckline",
 )
 
 
@@ -157,7 +167,6 @@ def is_bust_bone_name(bone_name: str) -> bool:
     if any(k in low for k in BUST_KEYWORDS):
         return True
     if "胸" in low:
-        # 如果是主干上骨骼 (如 UpperChest/Spine/上半身/胸部)，不作为胸部摇晃骨
         if low in (
             "胸部",
             "上半身",
@@ -357,7 +366,6 @@ def detect_model_forward_axis(bones):
 
 
 def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
-    # 🔑 优先检测整条链中是否包含真正的胸部骨骼（绕过 AuxBone / Parent 骨骼误判）
     if any(is_bust_bone_name(b.name) for b in chain_bones):
         return "bust"
 
@@ -534,7 +542,6 @@ def measure_bone_mesh_sphere(
     min_radius=0.065,
     max_radius=0.110,
 ):
-    """测量骨骼网格顶点球体。对 Head 骨骼强制 X 轴对齐 Head.head_local.x，解决非对称网格导致的侧向偏心！"""
     bone = armature_obj.data.bones.get(bone_name)
     if not bone:
         return None
@@ -543,7 +550,6 @@ def measure_bone_mesh_sphere(
         armature_obj, (bone_name, *extra_bone_names), bound_meshes
     )
     if len(pts) >= 12:
-        # X 轴强制锁定在骨骼中心线 (x = bone.head_local.x)，彻底杜绝非对称网格导致的侧向偏心！
         x_sym = bone.head_local.x
         ys = [p.y for p in pts]
         zs = [p.z for p in pts]
@@ -687,8 +693,6 @@ def measure_bone_mesh_capsule_centered(
         c_top = p_a_raw
         c_bot = p_b_raw
         c_axis = c_bot - c_top
-    c_len = c_axis.length
-    c_u = c_axis / c_len
 
     t_top_on_bone = (c_top - p_a_raw).dot(axis_u) / seg_len
     t_bot_on_bone = (c_bot - p_a_raw).dot(axis_u) / seg_len
@@ -745,8 +749,33 @@ def collect_linear_chains(roots, physics_bones):
     chains = []
 
     def walk(b, current_chain):
+        is_b_bust = is_bust_bone_name(b.name)
+        all_phys_children = [ch for ch in b.children if ch.name in physics_bones]
+
+        # 胸骨只延续胸骨子骨，挂在胸上的飘带/饰品骨（如 Bone_Piao210_L）独立拆链
+        if is_b_bust:
+            phys_children = [
+                ch for ch in all_phys_children if is_bust_bone_name(ch.name)
+            ]
+            detached_children = [
+                ch for ch in all_phys_children if not is_bust_bone_name(ch.name)
+            ]
+        else:
+            phys_children = all_phys_children
+            detached_children = []
+
+        # 多分叉总父骨（如 おっぱい調整 下面分出左右胸）绝不强行并入第一条子链，全部子分支对称独立成链
+        if not current_chain and len(phys_children) >= 2:
+            for ch in phys_children:
+                walk(ch, [])
+            for dch in detached_children:
+                walk(dch, [])
+            return
+
         current_chain.append(b)
-        phys_children = [ch for ch in b.children if ch.name in physics_bones]
+        for dch in detached_children:
+            walk(dch, [])
+
         if len(phys_children) == 1:
             walk(phys_children[0], current_chain)
         elif len(phys_children) > 1:
@@ -896,15 +925,7 @@ def probe_bone_collider_basis(col, armature_obj, bone_name, is_capsule, cache):
 
 
 def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=True):
-    """
-    【Rest Pose 坐标重置与鞋底精准接地】
-    1. 解除多用户网格共享 (make single-user)
-    2. Freeze 物体级 Transform (Location/Rotation/Scale)
-    3. 清空 Pose 骨骼姿态偏移
-    4. 🔑 锚点锁死：若 ground_to_zero=False 直接跳过接地；
-       若 ground_to_zero=True，仅搜寻双脚 X/Y 轴 15cm 范围内的真实鞋底，
-       100% 过滤背后拖地的超长披纱、长飘带、裙摆流苏，绝不误抬模型！
-    """
+    """Rest Pose 坐标重置与鞋底精准接地"""
     if not armature_obj or armature_obj.type != "ARMATURE":
         return 0.0
 
@@ -926,7 +947,6 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
             )
         ]
 
-    # 1. 重置 Pose 姿态
     if armature_obj.pose:
         for pb in armature_obj.pose.bones:
             pb.location = (0.0, 0.0, 0.0)
@@ -935,7 +955,6 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
             pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
             pb.scale = (1.0, 1.0, 1.0)
 
-    # 2. 冻结应用物体级 Transform
     target_objs = [armature_obj] + bound_meshes
     for obj in target_objs:
         obj.hide_viewport = False
@@ -953,14 +972,12 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
     for obj in target_objs:
         obj.select_set(False)
 
-    # 如果配置关闭了接地 (ground_to_zero=False)，直接在此返回！
     if not ground_to_zero or not bound_meshes:
         print(
             "   👟 [Rest Pose 重置] 已应用 Transform，保持原始坐标不进行 Z 轴抬升/下沉。"
         )
         return 0.0
 
-    # 3. 🔑 精准寻找脚骨 (FootL/FootR/Ankle) 的 X/Y/Z 轴三维位置
     bones = armature_obj.data.bones
     foot_nodes = []
     foot_cands = (
@@ -992,7 +1009,6 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
 
     for m in bound_meshes:
         m_name_low = m.name.lower()
-        # 排除网格名字带影子/阴影的物体
         if any(k in m_name_low for k in ("shadow", "影", "dummy", "ground", "floor")):
             continue
 
@@ -1004,18 +1020,14 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
         pts = co.reshape(-1, 3)
 
         mat_arm = np.array(arm_inv @ m.matrix_world, dtype=np.float32)
-        # 转换到 Armature 空间点阵
         pts_arm = pts @ mat_arm[:3, :3].T + mat_arm[:3, 3]
 
         if foot_nodes:
-            # 🔑 过滤核心：只选择位于双脚 X/Y 平面 15cm 范围内，且 Z 轴位于 [脚骨-20cm, 脚骨+5cm] 的真实鞋底顶点！
-            # 彻底摒弃背后拖地的超长披纱流苏！
             shoe_mask = np.zeros(n, dtype=bool)
             for f_pos in foot_nodes:
                 dx = pts_arm[:, 0] - f_pos.x
                 dy = pts_arm[:, 1] - f_pos.y
                 dz_f = pts_arm[:, 2] - f_pos.z
-                # 平面距离 <= 15cm 且 高度在脚骨下方 20cm 内
                 near_foot = (
                     (dx * dx + dy * dy <= 0.15 * 0.15)
                     & (dz_f >= -0.20)
@@ -1035,14 +1047,12 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
     shoe_min_z = min(candidate_zs)
     dz = -shoe_min_z
 
-    # 偏移量极小 (|dz| < 0.002m) 说明原本就在地面，绝不移动！
     if abs(dz) < 0.002:
         print("   👟 [精准接地] 真实鞋底已完美踩在 Z=0.0 地面，无视背部披纱。")
         return 0.0
 
     world_shift = Vector((0.0, 0.0, dz))
 
-    # 平移 EditBones (静置姿态骨骼)
     arm_shift = armature_obj.matrix_world.inverted().to_3x3() @ world_shift
     bpy.context.view_layer.objects.active = armature_obj
     bpy.ops.object.mode_set(mode="EDIT")
@@ -1051,7 +1061,6 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
         eb.tail += arm_shift
     bpy.ops.object.mode_set(mode="OBJECT")
 
-    # 平移 Mesh 顶点与 Shape Keys
     for m in bound_meshes:
         n = len(m.data.vertices)
         if n == 0:
