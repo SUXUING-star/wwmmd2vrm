@@ -112,7 +112,7 @@ def run(config):
         fix_high_heel_rig=True,
     )
     step2_shapekey.run()
-    step3_bind_vrm.run(bind_expressions=False)
+    step3_bind_vrm.run(bind_expressions=bind_expressions)
     step4_bake_texture.run(tex, max_tex_size=max_tex_size)
     step5_mtoon_materials.run(tex)
     step_vrma.run(config)
