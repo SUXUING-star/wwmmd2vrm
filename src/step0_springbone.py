@@ -21,58 +21,51 @@ from utils.spring_utils import (
 _classify_spring_part = classify_spring_part
 
 
-def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
-    """基于 Armature 血缘树清洗嵌套子链与总父链，防止两根链控制同一段骨头"""
-    bones = armature_obj.data.bones
-    chain_roots = []
-    for idx, cat, valid_bones in pre_chains:
-        r_name = valid_bones[0]
-        if r_name in bones:
-            chain_roots.append((idx, cat, valid_bones, r_name, bones[r_name]))
+def _deduplicate_overlapping_bones(pre_chains):
+    """仅剔除已被其他链占用的重叠骨骼，保留挂在胸/衣/裙上的独立饰品旁支链（如 Bone_Piao）。"""
+    # 优先保留较长的主链，再保留旁支链，避免同骨被多条 Spring 同时驱动
+    ordered = sorted(pre_chains, key=lambda x: (-len(x[2]), x[0]))
+    used_bones = set()
+    cleaned = []
 
-    descendant_roots = set()
-    for i, (_, _, _, r_a_name, b_a) in enumerate(chain_roots):
-        for j, (_, _, _, r_b_name, b_b) in enumerate(chain_roots):
-            if i != j and is_ancestor(b_a, b_b):
-                descendant_roots.add(r_a_name)
-                break
-
-    container_roots = set()
-    for i, (_, _, _, r_a_name, b_a) in enumerate(chain_roots):
-        if r_a_name in descendant_roots:
+    for idx, cat, v_bones in ordered:
+        fresh = [bn for bn in v_bones if bn not in used_bones]
+        if not fresh:
             continue
-        branches = [
-            r_b_name
-            for j, (_, _, _, r_b_name, b_b) in enumerate(chain_roots)
-            if i != j and is_ancestor(b_b, b_a) and r_b_name not in descendant_roots
-        ]
-        if len(branches) >= 2:
-            container_roots.add(r_a_name)
+        used_bones.update(fresh)
+        cleaned.append((idx, cat, fresh))
 
-    return [
-        (idx, cat, v_bones)
-        for idx, cat, v_bones, r_name, _ in chain_roots
-        if r_name not in descendant_roots and r_name not in container_roots
-    ]
+    cleaned.sort(key=lambda x: x[0])
+    return cleaned
 
 
-def _ensure_spring_tip_bones(armature_obj, pre_chains):
-    """为末端缺乏有效子骨的链补齐 AuxTip_ 节点"""
+def _ensure_single_bone_tips(armature_obj, pre_chains):
+    """仅为 1 节单骨弹簧链补 1 个末端 AuxTip_（已有 >=2 节的链不乱加骨，防止顶爆 max_bones）。"""
     bones = armature_obj.data.bones
     need_tip_bases = []
     seen = set()
+
     for _, _, v_bones in pre_chains:
-        last_name = v_bones[-1]
+        if len(v_bones) != 1:
+            continue
+        last_name = v_bones[0]
         if last_name in seen or last_name not in bones:
             continue
         last_b = bones[last_name]
-        has_valid_child = any(
-            (ch.head_local - last_b.head_local).length >= 0.005
-            for ch in last_b.children
+        # 若已有有效直系子骨，直接复用子骨而不新建骨骼
+        valid_ch = next(
+            (
+                ch.name
+                for ch in last_b.children
+                if (ch.head_local - last_b.head_local).length >= 0.005
+            ),
+            None,
         )
-        if not has_valid_child:
-            seen.add(last_name)
-            need_tip_bases.append(last_name)
+        if valid_ch:
+            v_bones.append(valid_ch)
+            continue
+        seen.add(last_name)
+        need_tip_bases.append(last_name)
 
     if not need_tip_bases:
         return {}
@@ -90,25 +83,14 @@ def _ensure_spring_tip_bones(armature_obj, pre_chains):
             base_eb = eb.get(base_name)
             if not base_eb:
                 continue
-            parent_vec = (
-                (base_eb.head - base_eb.parent.head)
-                if base_eb.parent is not None
-                else Vector((0.0, 0.0, 0.0))
-            )
             tail_vec = base_eb.tail - base_eb.head
-            if parent_vec.length >= 0.005:
-                dir_u = (
-                    tail_vec.normalized()
-                    if tail_vec.length >= 0.005
-                    and tail_vec.normalized().dot(parent_vec.normalized()) > 0.4
-                    else parent_vec.normalized()
-                )
-            elif tail_vec.length >= 0.005:
+            if tail_vec.length >= 0.005:
                 dir_u = tail_vec.normalized()
+                tip_head = base_eb.tail.copy()
             else:
-                continue
+                dir_u = Vector((0.0, -1.0, 0.0))
+                tip_head = base_eb.head + dir_u * 0.04
 
-            tip_head = base_eb.tail.copy()
             tip_tail = tip_head + dir_u * 0.02
             cand = f"AuxTip_{base_name}"
             idx = 1
@@ -136,7 +118,7 @@ def _ensure_spring_tip_bones(armature_obj, pre_chains):
 def build_vrm1_spring_bones(
     armature_obj, snapshot_data, rename_map=None, overwrite=True
 ):
-    """VRM 1.0 SpringBone 构建器（保留零长过滤、血缘去重、短骨降频避震，零碰撞体）"""
+    """VRM 1.0 SpringBone 构建器（零碰撞体，严格不误删旁支饰品链，不乱生 AuxTip 顶爆骨数）"""
     ext = getattr(armature_obj.data, "vrm_addon_extension", None)
     if not ext or not hasattr(ext, "spring_bone1"):
         return 0, 0
@@ -155,7 +137,7 @@ def build_vrm1_spring_bones(
     if not springs_spec:
         return 0, 0
 
-    # 1. 整理快照链：过滤 <5mm 零长关节 & 校验血缘
+    # 1. 整理快照链：校验父子血缘并过滤 <5mm 零长关节
     pre_chains = []
     for idx, sp_spec in enumerate(springs_spec):
         valid_bones = []
@@ -181,15 +163,14 @@ def build_vrm1_spring_bones(
             cat = "bust"
         pre_chains.append((idx, cat, valid_bones))
 
-    pre_chains = _deduplicate_chains_by_hierarchy(pre_chains, armature_obj)
+    pre_chains = _deduplicate_overlapping_bones(pre_chains)
 
-    # 2. 补全末端 AuxTip
-    tip_map = _ensure_spring_tip_bones(armature_obj, pre_chains)
+    # 2. 仅为单骨链补齐末端节点（已有 >=2 节的链绝不额外加骨）
+    tip_map = _ensure_single_bone_tips(armature_obj, pre_chains)
     bones = armature_obj.data.bones
     for _, _, v_bones in pre_chains:
-        last_b = v_bones[-1]
-        if last_b in tip_map:
-            v_bones.append(tip_map[last_b])
+        if len(v_bones) == 1 and v_bones[0] in tip_map:
+            v_bones.append(tip_map[v_bones[0]])
 
     valid_chains = [(idx, cat, vb) for idx, cat, vb in pre_chains if len(vb) >= 2]
 

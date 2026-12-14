@@ -557,7 +557,6 @@ def decimate_spring_chains_budgeted(
     direct_merge = {}
 
     def pop_best_interior(target_info):
-        # 绝不抽稀胸骨中段，保持左右对称完整
         if target_info["part"] == "bust":
             return False
         ch = target_info["chain"]
@@ -567,22 +566,24 @@ def decimate_spring_chains_budgeted(
             and len(ch) <= 3
         ):
             return False
-        best_i = 1
+        best_i = -1
         best_score = float("inf")
         for i in range(1, len(ch) - 1):
+            if ch[i] in protected_human_base:
+                continue
             d_prev = (head_of[ch[i]] - head_of[ch[i - 1]]).length
             d_next = (head_of[ch[i + 1]] - head_of[ch[i]]).length
             if d_prev + d_next < best_score:
                 best_score = d_prev + d_next
                 best_i = i
-        rm_bone = ch[best_i]
-        if rm_bone in protected_human_base:
+        if best_i < 0:
             return False
+        rm_bone = ch[best_i]
         direct_merge[rm_bone] = ch[best_i - 1]
         ch.pop(best_i)
         return True
 
-    # 第 2A 步：将所有超长非胸链抽稀到 target_len
+    # 第 2A 步：将超长非胸链抽稀到 target_len（遇受保护链跳过继续找下一条，不直接 break）
     while excess > 0:
         over_target = [
             info
@@ -591,8 +592,6 @@ def decimate_spring_chains_budgeted(
             and len(info["chain"]) > info["target_len"]
             and len(info["chain"]) >= 3
         ]
-        if not over_target:
-            break
         over_target.sort(
             key=lambda info: (
                 len(info["chain"]) - info["target_len"],
@@ -600,9 +599,14 @@ def decimate_spring_chains_budgeted(
             ),
             reverse=True,
         )
-        if not pop_best_interior(over_target[0]):
+        popped = False
+        for info in over_target:
+            if pop_best_interior(info):
+                popped = True
+                excess -= 1
+                break
+        if not popped:
             break
-        excess -= 1
 
     # 第 2B 步：若仍超预算，先放弃微小的 other 装饰链 (span < 0.14m)
     if excess > 0:
@@ -625,21 +629,24 @@ def decimate_spring_chains_budgeted(
                 excess -= 1
             ch.clear()
 
-    # 第 2C 步：若仍超预算，按优先级从低到高压缩中段（绝不压缩 bust）
+    # 第 2C 步：若仍超预算，按优先级从低到高压缩中段（遇受保护链跳过继续，绝不压缩 bust）
     while excess > 0:
         trimmable = [
             info
             for info in chains_info
             if info["part"] != "bust" and len(info["chain"]) >= 3
         ]
-        if not trimmable:
-            break
         trimmable.sort(
             key=lambda info: (info["prio"], info["span"], -len(info["chain"]))
         )
-        if not pop_best_interior(trimmable[0]):
+        popped = False
+        for info in trimmable:
+            if pop_best_interior(info):
+                popped = True
+                excess -= 1
+                break
+        if not popped:
             break
-        excess -= 1
 
     # 第 3 步：若仍超限，整条撤除最低优先级链（绝不撤 bust）
     if excess > 0:

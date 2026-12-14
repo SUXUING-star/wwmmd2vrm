@@ -692,7 +692,6 @@ def measure_bone_mesh_capsule_centered(
     if c_axis.length < 0.02:
         c_top = p_a_raw
         c_bot = p_b_raw
-        c_axis = c_bot - c_top
 
     t_top_on_bone = (c_top - p_a_raw).dot(axis_u) / seg_len
     t_bot_on_bone = (c_bot - p_a_raw).dot(axis_u) / seg_len
@@ -752,7 +751,7 @@ def collect_linear_chains(roots, physics_bones):
         is_b_bust = is_bust_bone_name(b.name)
         all_phys_children = [ch for ch in b.children if ch.name in physics_bones]
 
-        # 胸骨只延续胸骨子骨，挂在胸上的飘带/饰品骨（如 Bone_Piao210_L）独立拆链
+        # 胸骨只延续胸骨子骨，挂在胸上的飘带/饰品骨独立拆链
         if is_b_bust:
             phys_children = [
                 ch for ch in all_phys_children if is_bust_bone_name(ch.name)
@@ -764,8 +763,11 @@ def collect_linear_chains(roots, physics_bones):
             phys_children = all_phys_children
             detached_children = []
 
-        # 多分叉总父骨（如 おっぱい調整 下面分出左右胸）绝不强行并入第一条子链，全部子分支对称独立成链
-        if not current_chain and len(phys_children) >= 2:
+        # 仅对胸部/胸部调整容器骨（下面分出 >=2 条胸骨子链）跳过总根，绝不吞掉普通饰品/飘带分叉根骨
+        bust_child_cnt = sum(
+            1 for ch in all_phys_children if is_bust_bone_name(ch.name)
+        )
+        if not current_chain and bust_child_cnt >= 2:
             for ch in phys_children:
                 walk(ch, [])
             for dch in detached_children:

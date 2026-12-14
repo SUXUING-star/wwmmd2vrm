@@ -51,6 +51,8 @@ PHYSICS_SPRING_KEYWORDS = (
     "belt",
     "earring",
     "flower",
+    "brooch",
+    "neckline",
     "accessory",
     "fur",
     "髪",
@@ -204,7 +206,6 @@ BASE_BONE_RENAME_MAP = {
     "rightToes": "ToesR",
     "ball_r": "ToesR",
     "Bip001 R Toe0": "ToesR",
-    # 左手指映射
     "左親指０": "Thumb0L",
     "左親指0": "Thumb0L",
     "左拇指0": "Thumb0L",
@@ -277,7 +278,6 @@ BASE_BONE_RENAME_MAP = {
     "左小指3": "LittleDistalL",
     "LittleFinger3_L": "LittleDistalL",
     "pinky_03_l": "LittleDistalL",
-    # 右手指映射
     "右親指０": "Thumb0R",
     "右親指0": "Thumb0R",
     "右拇指0": "Thumb0R",
