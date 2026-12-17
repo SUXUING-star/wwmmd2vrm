@@ -348,7 +348,14 @@ def _classify_gltf_spring_type(sname, root_bone_name):
         k in comb
         for k in (
             "skirt",
+            "dress",
+            "gown",
+            "robe",
+            "coat",
+            "cloak",
+            "apron",
             "スカート",
+            "裾",
             "裙",
             "front_skirt",
             "side_skirt",

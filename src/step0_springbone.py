@@ -40,95 +40,18 @@ def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
     for i, (_, _, _, r_a_name, b_a) in enumerate(chain_roots):
         if r_a_name in descendant_roots:
             continue
-        branches = [
-            r_b_name
-            for j, (_, _, _, r_b_name, b_b) in enumerate(chain_roots)
-            if i != j and is_ancestor(b_b, b_a) and r_b_name not in descendant_roots
-        ]
+        branches = []
+        for j, (_, _, _, r_b_name, b_b) in enumerate(chain_roots):
+            if i != j and is_ancestor(b_b, b_a) and (r_b_name not in descendant_roots):
+                branches.append(r_b_name)
         if len(branches) >= 2:
             container_roots.add(r_a_name)
 
     return [
         (idx, cat, v_bones)
         for idx, cat, v_bones, r_name, _ in chain_roots
-        if r_name not in descendant_roots and r_name not in container_roots
+        if (r_name not in descendant_roots) and (r_name not in container_roots)
     ]
-
-
-def _ensure_spring_tip_bones(armature_obj, pre_chains):
-    bones = armature_obj.data.bones
-    need_tip_bases = []
-    seen = set()
-    for _, _, v_bones in pre_chains:
-        last_name = v_bones[-1]
-        if last_name in seen or last_name not in bones:
-            continue
-        last_b = bones[last_name]
-        has_valid_child = any(
-            (ch.head_local - last_b.head_local).length >= 0.005
-            for ch in last_b.children
-        )
-        if not has_valid_child:
-            seen.add(last_name)
-            need_tip_bases.append(last_name)
-
-    if not need_tip_bases:
-        return {}
-
-    prev_active = bpy.context.view_layer.objects.active
-    tip_map = {}
-    try:
-        bpy.context.view_layer.objects.active = armature_obj
-        if bpy.context.mode != "EDIT":
-            bpy.ops.object.mode_set(mode="EDIT")
-        eb = armature_obj.data.edit_bones
-        existing = {b.name for b in eb}
-
-        for base_name in need_tip_bases:
-            base_eb = eb.get(base_name)
-            if not base_eb:
-                continue
-            parent_vec = (
-                (base_eb.head - base_eb.parent.head)
-                if base_eb.parent is not None
-                else Vector((0.0, 0.0, 0.0))
-            )
-            tail_vec = base_eb.tail - base_eb.head
-            if parent_vec.length >= 0.005:
-                dir_u = (
-                    tail_vec.normalized()
-                    if tail_vec.length >= 0.005
-                    and tail_vec.normalized().dot(parent_vec.normalized()) > 0.4
-                    else parent_vec.normalized()
-                )
-            elif tail_vec.length >= 0.005:
-                dir_u = tail_vec.normalized()
-            else:
-                continue
-
-            tip_head = base_eb.tail.copy()
-            tip_tail = tip_head + dir_u * 0.02
-            cand = f"AuxTip_{base_name}"
-            idx = 1
-            while cand in existing:
-                cand = f"AuxTip_{base_name}_{idx}"
-                idx += 1
-            existing.add(cand)
-
-            tip_eb = eb.new(cand)
-            tip_eb.head = tip_head
-            tip_eb.tail = tip_tail
-            tip_eb.parent = base_eb
-            tip_eb.use_connect = True
-            tip_eb.use_deform = False
-            tip_map[base_name] = cand
-    finally:
-        if bpy.context.mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
-        if prev_active and prev_active.name in bpy.data.objects:
-            bpy.context.view_layer.objects.active = prev_active
-
-    return tip_map
 
 
 def build_vrm1_spring_bones(
@@ -178,14 +101,6 @@ def build_vrm1_spring_bones(
         pre_chains.append((idx, cat, valid_bones))
 
     pre_chains = _deduplicate_chains_by_hierarchy(pre_chains, armature_obj)
-
-    tip_map = _ensure_spring_tip_bones(armature_obj, pre_chains)
-    bones = armature_obj.data.bones
-    for _, _, v_bones in pre_chains:
-        last_b = v_bones[-1]
-        if last_b in tip_map:
-            v_bones.append(tip_map[last_b])
-
     valid_chains = [(idx, cat, vb) for idx, cat, vb in pre_chains if len(vb) >= 2]
 
     created = 0
@@ -401,6 +316,32 @@ def get_snapshot_spring_roots_and_colliders(armature_obj):
         joints = sp.get("joints", [])
         if joints and joints[0].get("bone"):
             names.add(joints[0]["bone"])
+    return names
+
+
+def get_snapshot_priority_spring_roots(armature_obj):
+    """仅硬保护胸骨与裙摆链根骨，允许袖边/发卡/耳饰等微链在超骨数预算时让位合并。"""
+    if not armature_obj or SNAPSHOT_PROP not in armature_obj:
+        return set()
+    try:
+        snap = json.loads(armature_obj[SNAPSHOT_PROP])
+    except Exception:
+        return set()
+
+    names = set()
+    for sp in snap.get("springs", []):
+        part = sp.get("part", "")
+        joints = sp.get("joints", [])
+        if not joints:
+            continue
+        root_b = joints[0].get("bone")
+        if not root_b:
+            continue
+        if part in ("bust", "front_skirt", "side_skirt", "skirt") or any(
+            k in root_b.lower()
+            for k in ("skirt", "dress", "bust", "boob", "oppai", "裙", "胸")
+        ):
+            names.add(root_b)
     return names
 
 

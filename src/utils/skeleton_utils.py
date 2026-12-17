@@ -482,7 +482,7 @@ def decimate_spring_chains_budgeted(
     bound_meshes=None,
     rename_map=None,
 ):
-    """优先保住前/侧裙摆的 3 节大腿中段碰撞关节及长发分段，裁掉微小饰品子链。"""
+    """优先保住前/侧裙摆和全部裙摆关节，超 240 骨预算时先压袖边/挂件/多余发链，最后才动裙骨。"""
     bones = armature_obj.data.bones
     rename_map = rename_map or {}
 
@@ -495,16 +495,19 @@ def decimate_spring_chains_budgeted(
 
     chains_info = []
     all_spring_bones = set()
+    # 胸部与裙摆最高优先级，袖边/饰品最低，避免小挂件把裙骨预算吃光
     prio_table = {
-        "bust": 4,
-        "bangs": 3,
-        "front_skirt": 3,
-        "side_skirt": 2,
-        "sleeve": 2,
-        "hair": 2,
-        "skirt": 1,
+        "bust": 6,
+        "front_skirt": 5,
+        "side_skirt": 4,
+        "skirt": 3,
+        "bangs": 2,
+        "hair": 1,
+        "sleeve": 0,
+        "strap_accessory": 0,
         "other": 0,
     }
+    skirt_parts = {"front_skirt", "side_skirt", "skirt"}
 
     for sp_spec in snap.get("springs", []):
         ch = []
@@ -519,10 +522,18 @@ def decimate_spring_chains_budgeted(
             part = sp_spec.get("part") or classify_spring_part(ch[0])
             span = (bones[ch[-1]].head_local - bones[ch[0]].head_local).length
 
-            if part in ("front_skirt", "side_skirt", "skirt", "sleeve"):
-                target_len = 4 if span >= 0.35 else (3 if span >= 0.15 else 2)
-            else:
+            if part == "bust":
+                target_len = len(ch)
+            elif part == "front_skirt":
+                # 前裙片（如挡在内裤前的 Dress_A_01..06）尽可能全节保留
+                target_len = len(ch) if len(ch) <= 6 else 5
+            elif part in ("side_skirt", "skirt"):
+                target_len = min(len(ch), 5) if span >= 0.35 else min(len(ch), 4)
+            elif part in ("bangs", "hair"):
                 target_len = 4 if span >= 0.40 else (3 if span >= 0.18 else 2)
+            else:
+                target_len = 3 if span >= 0.35 else 2
+
             chains_info.append(
                 {
                     "chain": ch,
@@ -536,6 +547,7 @@ def decimate_spring_chains_budgeted(
     if max_bones <= 0 or len(bones) <= max_bones:
         return 0, {}, all_spring_bones
 
+    # 先清理非弹簧的 twist / aux / cancel 等杂骨
     merged_total, child_to_surv = merge_excess_bones_to_limit(
         armature_obj,
         protected_human_base | all_spring_bones,
@@ -553,13 +565,9 @@ def decimate_spring_chains_budgeted(
     head_of = {b.name: b.head_local.copy() for b in bones}
     direct_merge = {}
 
-    def pop_best_interior(target_info):
+    def pop_best_interior(target_info, min_len=2):
         ch = target_info["chain"]
-        if (
-            target_info["part"] in ("front_skirt", "side_skirt", "skirt", "sleeve")
-            and target_info["span"] > 0.20
-            and len(ch) <= 3
-        ):
+        if len(ch) <= min_len or len(ch) < 3:
             return False
         best_i = 1
         best_score = float("inf")
@@ -576,6 +584,18 @@ def decimate_spring_chains_budgeted(
         ch.pop(best_i)
         return True
 
+    def drop_chain_to_parent(info):
+        nonlocal excess
+        ch = info["chain"]
+        if not ch or any(bn in protected_human_base for bn in ch):
+            return False
+        for bn in reversed(ch):
+            direct_merge[bn] = orig_parent_of.get(bn)
+            excess -= 1
+        ch.clear()
+        return True
+
+    # 1. 先按 target_len 抽稀超长链（低优先级先抽，比如 12~25 节长链先压到 4~5 节）
     while excess > 0:
         over_target = [
             info
@@ -586,63 +606,117 @@ def decimate_spring_chains_budgeted(
             break
         over_target.sort(
             key=lambda info: (
-                len(info["chain"]) - info["target_len"],
                 -info["prio"],
+                len(info["chain"]) - info["target_len"],
             ),
             reverse=True,
         )
-        if not pop_best_interior(over_target[0]):
+        popped = False
+        for info in over_target:
+            if pop_best_interior(info, min_len=info["target_len"]):
+                popped = True
+                excess -= 1
+                break
+        if not popped:
             break
-        excess -= 1
 
+    # 2. 优先把非胸非裙的微小挂件/袖边/短饰品链整链合并进父骨，腾出预算保裙骨
     if excess > 0:
-        micro_other = [
+        small_non_skirt = [
             info
             for info in chains_info
-            if info["part"] == "other"
-            and info["span"] < 0.14
+            if info["part"] not in skirt_parts
+            and info["part"] != "bust"
             and len(info["chain"]) >= 2
+            and (info["prio"] == 0 or info["span"] < 0.22 or len(info["chain"]) <= 2)
         ]
-        micro_other.sort(key=lambda info: info["span"])
-        for info in micro_other:
+        small_non_skirt.sort(
+            key=lambda info: (info["prio"], len(info["chain"]), info["span"])
+        )
+        for info in small_non_skirt:
             if excess <= 0:
                 break
-            ch = info["chain"]
-            if any(bn in protected_human_base for bn in ch):
-                continue
-            for bn in reversed(ch):
-                direct_merge[bn] = orig_parent_of.get(bn)
-                excess -= 1
-            ch.clear()
+            drop_chain_to_parent(info)
 
+    # 3. 压缩非裙链（袖子、头发、刘海等）到 2 节
     while excess > 0:
-        trimmable = [info for info in chains_info if len(info["chain"]) >= 3]
-        if not trimmable:
+        non_skirt_trim = [
+            info
+            for info in chains_info
+            if info["part"] not in skirt_parts
+            and info["part"] != "bust"
+            and len(info["chain"]) >= 3
+        ]
+        if not non_skirt_trim:
             break
-        trimmable.sort(
+        non_skirt_trim.sort(
             key=lambda info: (info["prio"], info["span"], -len(info["chain"]))
         )
-        if not pop_best_interior(trimmable[0]):
+        popped = False
+        for info in non_skirt_trim:
+            if pop_best_interior(info, min_len=2):
+                popped = True
+                excess -= 1
+                break
+        if not popped:
             break
-        excess -= 1
 
+    # 4. 如仍超 240，优先丢弃非胸非裙链（袖子/饰品/次要发束），绝不先丢裙骨
     if excess > 0:
-        droppable = [
+        droppable_non_skirt = [
             info
             for info in chains_info
-            if len(info["chain"]) >= 2 and info["part"] != "bust"
+            if info["part"] not in skirt_parts
+            and info["part"] != "bust"
+            and len(info["chain"]) >= 2
         ]
-        droppable.sort(key=lambda info: (info["prio"], info["span"]))
-        for info in droppable:
+        droppable_non_skirt.sort(key=lambda info: (info["prio"], info["span"]))
+        for info in droppable_non_skirt:
             if excess <= 0:
                 break
-            ch = info["chain"]
-            if any(bn in protected_human_base for bn in ch):
-                continue
-            for bn in reversed(ch):
-                direct_merge[bn] = orig_parent_of.get(bn)
+            drop_chain_to_parent(info)
+
+    # 5. 万不得已仍超 240 时，先尽量保住裙摆至少 3 节（前裙片最后动）
+    while excess > 0:
+        skirt_trim3 = [
+            info
+            for info in chains_info
+            if info["part"] in skirt_parts and len(info["chain"]) >= 4
+        ]
+        if not skirt_trim3:
+            break
+        skirt_trim3.sort(
+            key=lambda info: (info["prio"], -len(info["chain"]), info["span"])
+        )
+        popped = False
+        for info in skirt_trim3:
+            if pop_best_interior(info, min_len=3):
+                popped = True
                 excess -= 1
-            ch.clear()
+                break
+        if not popped:
+            break
+
+    # 6. 极限兜底（保证绝对 <= max_bones）
+    while excess > 0:
+        skirt_trim2 = [
+            info
+            for info in chains_info
+            if info["part"] in skirt_parts and len(info["chain"]) >= 3
+        ]
+        if not skirt_trim2:
+            break
+        skirt_trim2.sort(
+            key=lambda info: (info["prio"], -len(info["chain"]), info["span"])
+        )
+        popped = False
+        for info in skirt_trim2:
+            if pop_best_interior(info, min_len=2):
+                popped = True
+                excess -= 1
+                break
+        if not popped:
+            break
 
     if direct_merge:
         spring_surv = {}

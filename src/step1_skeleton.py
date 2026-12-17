@@ -4,10 +4,11 @@ import time
 
 import bpy
 
+from step0_clean import is_mmd_physics_object
 from step0_springbone import (
     SNAPSHOT_PROP,
     build_vrm1_spring_bones,
-    get_snapshot_spring_roots_and_colliders,
+    get_snapshot_priority_spring_roots,
     snapshot_mmd_physics_to_armature,
 )
 from step1_bone_map import (
@@ -49,6 +50,7 @@ def run(
     if armature_obj:
         # 强制重置 Rest Pose 坐标系并下沉接地，解决原作者浮空在半空中的问题
         reset_rest_pose_and_ground(armature_obj)
+
         # 第一道闸门：彻底粉碎历史残存快照
         if SNAPSHOT_PROP in armature_obj:
             try:
@@ -56,7 +58,17 @@ def run(
             except Exception:
                 pass
 
+        # 此时 MMD 刚体还在且骨架已重置，抓取最准确的实时刚体物理拓扑
         snapshot_mmd_physics_to_armature(armature_obj, overwrite=True)
+
+        # 快照抓取完成后立即清理全部刚体/关节对象，避免干扰后续绑定与裁剪
+        removed_phys = 0
+        for obj in list(bpy.data.objects):
+            if is_mmd_physics_object(obj):
+                bpy.data.objects.remove(obj, do_unlink=True)
+                removed_phys += 1
+        if removed_phys:
+            print(f"   🧹 已清理 {removed_phys} 个 MMD 刚体/关节对象")
 
         bound_meshes = get_bound_meshes(armature_obj)
         ensure_object_mode(armature_obj)
@@ -386,12 +398,12 @@ def run(
             "HandL",
             "HandR",
         }
-        spring_roots = {
+        priority_spring_roots = {
             final_rename_map.get(n, n)
-            for n in get_snapshot_spring_roots_and_colliders(armature_obj)
+            for n in get_snapshot_priority_spring_roots(armature_obj)
         }
         protected_human_base = (
-            set(assigned.values()) | vrm_collider_bones | spring_roots
+            set(assigned.values()) | vrm_collider_bones | priority_spring_roots
         )
 
         budget_cnt, budget_map, surviving_spring_bones = (

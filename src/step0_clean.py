@@ -6,7 +6,6 @@ import bpy
 from mathutils import Vector, kdtree
 
 from step0_mat_map import classify_surface_for_normals, extract_material_base_image
-from step0_springbone import snapshot_mmd_physics_to_armature
 
 
 def snapshot_custom_normals(mesh):
@@ -724,7 +723,7 @@ def push_vertices_along_normals(obj, strength=0.0004):
     mesh.update()
 
 
-def is_mmd_physics_or_garbage(obj):
+def is_mmd_physics_object(obj):
     if getattr(obj, "mmd_type", "NONE") in ("RIGID_BODY", "JOINT"):
         return True
     if obj.type == "EMPTY" and obj.name.lower() in ("joints", "rigidbodies"):
@@ -734,6 +733,12 @@ def is_mmd_physics_or_garbage(obj):
     for col in obj.users_collection:
         if col.name.lower() in ("rigidbodies", "joints"):
             return True
+    return False
+
+
+def is_mmd_garbage_object(obj):
+    if is_mmd_physics_object(obj):
+        return False
     if obj.type == "MESH":
         name_low = obj.name.lower()
         if any(
@@ -758,6 +763,10 @@ def is_mmd_physics_or_garbage(obj):
     return False
 
 
+def is_mmd_physics_or_garbage(obj):
+    return is_mmd_physics_object(obj) or is_mmd_garbage_object(obj)
+
+
 def clear_mmd_armature_constraints():
     cleared = 0
     for arm in bpy.data.objects:
@@ -777,21 +786,22 @@ def clear_mmd_armature_constraints():
 
 
 def run():
-    print(">>> [步骤 0] 无损法线保护 + 皮肤代理法线重构 + 清理 mmd_tools 刚体/关节...")
+    print(
+        ">>> [步骤 0] 无损法线保护 + 皮肤代理法线重构 + 清理阴影/Dummy（刚体延后到步骤1抓完快照再清）..."
+    )
 
-    snapshot_mmd_physics_to_armature()
     clear_mmd_armature_constraints()
 
     removed_cnt = 0
     for obj in list(bpy.data.objects):
-        if is_mmd_physics_or_garbage(obj):
+        if is_mmd_garbage_object(obj):
             bpy.data.objects.remove(obj, do_unlink=True)
             removed_cnt += 1
     if removed_cnt:
-        print(f"   🧹 已清理 {removed_cnt} 个冗余刚体/关节/Dummy对象")
+        print(f"   🧹 已清理 {removed_cnt} 个冗余 Shadow/Dummy 对象")
 
     for obj in list(bpy.data.objects):
-        if obj.type != "MESH" or not obj.data:
+        if obj.type != "MESH" or not obj.data or is_mmd_physics_object(obj):
             continue
 
         # 清除 mmd_tools 生成的实心描边修改器（防止生成脏黑描边缝隙）
