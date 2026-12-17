@@ -89,7 +89,6 @@ def _iter_color_inputs(node):
         return [inp for inp in node.inputs if inp.type == "SHADER"]
 
     if node.type in ("MIX", "MIX_RGB"):
-        # Blender 3/4 混合节点：跳过 Factor/Fac (inputs[0])，只追颜色插槽
         return [
             inp
             for inp in node.inputs
@@ -97,7 +96,6 @@ def _iter_color_inputs(node):
             and inp.type in ("RGBA", "VECTOR")
         ]
 
-    # 通用调色/组节点：排除 Factor、Alpha、Normal、Value 类标量控制口
     return [
         inp
         for inp in node.inputs
@@ -105,8 +103,8 @@ def _iter_color_inputs(node):
     ]
 
 
-def _find_upstream_tex_image(node, depth=0, visited=None):
-    if not node or depth > 8 or getattr(node, "mute", False):
+def _find_upstream_tex_image(node, depth=0, visited=None, allow_non_base=False):
+    if not node or depth > 10 or getattr(node, "mute", False):
         return None
     if visited is None:
         visited = set()
@@ -116,75 +114,311 @@ def _find_upstream_tex_image(node, depth=0, visited=None):
     visited.add(ptr)
 
     if node.type == "TEX_IMAGE" and node.image:
-        if node.name.lower().startswith(_NON_BASE_NODE_PREFIXES):
-            return None
-        if not _is_toon_or_sphere_image(node.image):
-            return node.image
-        return None
+        if not allow_non_base:
+            if node.name.lower().startswith(_NON_BASE_NODE_PREFIXES):
+                return None
+            if _is_toon_or_sphere_image(node.image):
+                return None
+        return node.image
 
-    for inp in _iter_color_inputs(node):
+    inputs = node.inputs if allow_non_base else _iter_color_inputs(node)
+    for inp in inputs:
         if inp.is_linked:
             for link in inp.links:
                 if getattr(link, "is_muted", False):
                     continue
-                res = _find_upstream_tex_image(link.from_node, depth + 1, visited)
+                res = _find_upstream_tex_image(
+                    link.from_node,
+                    depth + 1,
+                    visited,
+                    allow_non_base=allow_non_base,
+                )
                 if res:
                     return res
     return None
 
 
-def extract_material_base_image(mat):
-    """精准沿 Material Output -> Shader -> Color 连线逆向提取 Base 贴图"""
-    if not mat or not mat.use_nodes or not mat.node_tree:
+def _find_upstream_image_from_socket(sock, allow_non_base=False):
+    if not sock or not sock.is_linked:
         return None
-    nodes = mat.node_tree.nodes
+    for link in sock.links:
+        if getattr(link, "is_muted", False):
+            continue
+        img = _find_upstream_tex_image(
+            link.from_node, depth=0, visited=set(), allow_non_base=allow_non_base
+        )
+        if img:
+            return img
+    return None
 
-    # 1. 最优先：从当前激活的 Material Output 沿有效着色连线逆向追踪
+
+def _get_active_output_node(nodes):
     outputs = [n for n in nodes if n.type == "OUTPUT_MATERIAL"]
     active_out = next(
         (n for n in outputs if getattr(n, "is_active_output", False)), None
     )
     if active_out is None and outputs:
         active_out = outputs[0]
-    if active_out:
-        img = _find_upstream_tex_image(active_out)
-        if img:
-            return img
+    return active_out
 
-    # 2. 次优先：检查 mmd_shader 的 Base Tex 链
-    mmd_shader = nodes.get("mmd_shader")
-    if mmd_shader and "Base Tex" in mmd_shader.inputs:
-        inp = mmd_shader.inputs["Base Tex"]
-        if inp.is_linked:
-            for link in inp.links:
-                if not getattr(link, "is_muted", False):
-                    img = _find_upstream_tex_image(link.from_node)
-                    if img:
-                        return img
 
-    # 3. 检查 Principled BSDF 的 Base Color 链
-    for node in nodes:
-        if node.type == "BSDF_PRINCIPLED":
-            inp = node.inputs.get("Base Color")
-            if inp and inp.is_linked:
+def _collect_reachable_nodes(start_node, max_depth=16):
+    found = []
+    visited = set()
+
+    def walk(node, depth):
+        if not node or depth > max_depth or getattr(node, "mute", False):
+            return
+        ptr = node.as_pointer()
+        if ptr in visited:
+            return
+        visited.add(ptr)
+        found.append(node)
+        for inp in node.inputs:
+            if inp.is_linked:
                 for link in inp.links:
                     if not getattr(link, "is_muted", False):
-                        img = _find_upstream_tex_image(link.from_node)
-                        if img:
-                            return img
+                        walk(link.from_node, depth + 1)
 
-    # 4. 检查尚未被静音的 mmd_base_tex 节点（仅当上面所有连线追踪失败时）
-    base_node = nodes.get("mmd_base_tex")
-    if (
-        base_node
-        and base_node.type == "TEX_IMAGE"
-        and base_node.image
-        and not getattr(base_node, "mute", False)
-    ):
-        if not _is_toon_or_sphere_image(base_node.image):
-            return base_node.image
+    walk(start_node, 0)
+    return found
 
-    # 5. 最后兜底：仅取非遮罩、非黑图、且不是专门连往 Alpha/Normal/Fac 的节点
+
+def inspect_mmd_material_wiring(mat):
+    """直接读取 Blender 节点树与 mmd_material 的真实接线与混合属性，绝不盲猜。"""
+    result = {
+        "base_img": None,
+        "alpha_img": None,
+        "emissive_img": None,
+        "sphere_img": None,
+        "sphere_type": "0",
+        "diffuse": (1.0, 1.0, 1.0),
+        "ambient": (0.0, 0.0, 0.0),
+        "alpha": 1.0,
+        "double_sided": not bool(getattr(mat, "use_backface_culling", False)),
+        "blend_method": str(getattr(mat, "blend_method", "") or ""),
+        "surface_method": str(getattr(mat, "surface_render_method", "") or ""),
+        "uses_transparent_bsdf": False,
+        "uses_additive_shader": False,
+    }
+    if not mat:
+        return result
+
+    nodes = mat.node_tree.nodes if (mat.use_nodes and mat.node_tree) else None
+    active_out = _get_active_output_node(nodes) if nodes else None
+    surf_inp = active_out.inputs.get("Surface") if active_out else None
+    has_active_surface = bool(surf_inp and surf_inp.is_linked)
+    reachable = (
+        _collect_reachable_nodes(active_out)
+        if (active_out and has_active_surface)
+        else []
+    )
+
+    mmd_shader = None
+    for n in reachable:
+        if n.name == "mmd_shader" or "Base Tex" in n.inputs:
+            mmd_shader = n
+            break
+    if mmd_shader is None and nodes:
+        cand = nodes.get("mmd_shader")
+        if cand and not getattr(cand, "mute", False):
+            mmd_shader = cand
+
+    mmd_mat = getattr(mat, "mmd_material", None)
+    has_mmd_meta = bool(
+        mmd_mat
+        and (
+            mmd_shader is not None
+            or getattr(mmd_mat, "name_j", "")
+            or getattr(mmd_mat, "name_e", "")
+            or str(getattr(mmd_mat, "sphere_texture_type", "0")) != "0"
+        )
+    )
+
+    if has_mmd_meta:
+        try:
+            dc = mmd_mat.diffuse_color
+            result["diffuse"] = (float(dc[0]), float(dc[1]), float(dc[2]))
+        except Exception:
+            pass
+        try:
+            ac = mmd_mat.ambient_color
+            result["ambient"] = (float(ac[0]), float(ac[1]), float(ac[2]))
+        except Exception:
+            pass
+        try:
+            result["alpha"] = float(mmd_mat.alpha)
+        except Exception:
+            pass
+        try:
+            result["double_sided"] = bool(mmd_mat.is_double_sided)
+        except Exception:
+            pass
+        try:
+            result["sphere_type"] = str(getattr(mmd_mat, "sphere_texture_type", "0"))
+        except Exception:
+            pass
+    elif reachable:
+        for n in reachable:
+            if n.type == "BSDF_PRINCIPLED":
+                bc = n.inputs.get("Base Color")
+                if bc and not bc.is_linked:
+                    c = bc.default_value
+                    result["diffuse"] = (float(c[0]), float(c[1]), float(c[2]))
+                al = n.inputs.get("Alpha")
+                if al and not al.is_linked:
+                    result["alpha"] = float(al.default_value)
+                break
+
+    if not nodes:
+        return result
+
+    for n in reachable:
+        if n.type == "BSDF_TRANSPARENT":
+            result["uses_transparent_bsdf"] = True
+        elif n.type == "ADD_SHADER":
+            result["uses_additive_shader"] = True
+
+    # 1. 提取 Base 贴图：优先严格沿激活 Output 的连线追踪
+    base_img = None
+    if active_out and has_active_surface:
+        base_img = _find_upstream_tex_image(active_out, allow_non_base=False)
+    elif mmd_shader and "Base Tex" in mmd_shader.inputs:
+        base_img = _find_upstream_image_from_socket(
+            mmd_shader.inputs["Base Tex"], allow_non_base=False
+        )
+    else:
+        for n in nodes:
+            if n.type == "BSDF_PRINCIPLED":
+                base_img = _find_upstream_image_from_socket(
+                    n.inputs.get("Base Color"), allow_non_base=False
+                )
+                if base_img:
+                    break
+        if base_img is None:
+            base_node = nodes.get("mmd_base_tex")
+            if (
+                base_node
+                and base_node.type == "TEX_IMAGE"
+                and base_node.image
+                and not getattr(base_node, "mute", False)
+                and not _is_toon_or_sphere_image(base_node.image)
+            ):
+                base_img = base_node.image
+    result["base_img"] = base_img
+
+    # 2. 提取 Sphere / SubTex 贴图
+    sphere_img = None
+    if mmd_shader:
+        for sock_name in ("Sphere Tex", "Sub Tex"):
+            if sock_name in mmd_shader.inputs:
+                sphere_img = _find_upstream_image_from_socket(
+                    mmd_shader.inputs[sock_name], allow_non_base=True
+                )
+                if sphere_img:
+                    break
+    if sphere_img is None:
+        sph_node = nodes.get("mmd_sphere_tex") or nodes.get("mmd_sub_tex")
+        if (
+            sph_node
+            and sph_node.type == "TEX_IMAGE"
+            and sph_node.image
+            and not getattr(sph_node, "mute", False)
+            and result["sphere_type"] != "0"
+        ):
+            sphere_img = sph_node.image
+    result["sphere_img"] = sphere_img
+
+    # 3. 提取独立 Alpha 遮罩贴图（仅当与 base_img 不同时记录，避免将普通 RGB 漫反射图误当灰度遮罩）
+    alpha_img = None
+    if mmd_shader and "Base Alpha" in mmd_shader.inputs:
+        cand_a = _find_upstream_image_from_socket(
+            mmd_shader.inputs["Base Alpha"], allow_non_base=True
+        )
+        if cand_a is not None and cand_a != base_img:
+            alpha_img = cand_a
+
+    if alpha_img is None:
+        for n in reachable:
+            if n.type == "BSDF_PRINCIPLED":
+                cand_a = _find_upstream_image_from_socket(
+                    n.inputs.get("Alpha"), allow_non_base=True
+                )
+                if cand_a is not None and cand_a != base_img:
+                    alpha_img = cand_a
+                    break
+            elif n.type == "MIX_SHADER":
+                has_trans_branch = any(
+                    inp.type == "SHADER"
+                    and inp.is_linked
+                    and any(
+                        (not getattr(lk, "is_muted", False))
+                        and lk.from_node.type == "BSDF_TRANSPARENT"
+                        for lk in inp.links
+                    )
+                    for inp in n.inputs
+                )
+                if has_trans_branch:
+                    cand_a = _find_upstream_image_from_socket(
+                        n.inputs.get("Fac"), allow_non_base=True
+                    )
+                    if cand_a is not None and cand_a != base_img:
+                        alpha_img = cand_a
+                        break
+    result["alpha_img"] = alpha_img
+
+    # 4. 提取 Emissive 自发光贴图
+    emissive_img = None
+    for n in reachable:
+        if n.type == "BSDF_PRINCIPLED":
+            e_col = n.inputs.get("Emission Color") or n.inputs.get("Emission")
+            e_str = n.inputs.get("Emission Strength")
+            str_active = (
+                e_str is None
+                or e_str.is_linked
+                or float(getattr(e_str, "default_value", 0.0)) > 0.01
+            )
+            if e_col and e_col.is_linked and str_active:
+                cand_e = _find_upstream_image_from_socket(e_col, allow_non_base=False)
+                if cand_e is not None:
+                    emissive_img = cand_e
+                    break
+        elif n.type == "EMISSION" and (
+            result["uses_additive_shader"]
+            or any(rn.type == "MIX_SHADER" for rn in reachable)
+        ):
+            e_str = n.inputs.get("Strength")
+            str_active = (
+                e_str is None
+                or e_str.is_linked
+                or float(getattr(e_str, "default_value", 0.0)) > 0.01
+            )
+            if str_active:
+                cand_e = _find_upstream_image_from_socket(
+                    n.inputs.get("Color"), allow_non_base=False
+                )
+                if cand_e is not None and cand_e != base_img:
+                    emissive_img = cand_e
+                    break
+    result["emissive_img"] = emissive_img
+
+    return result
+
+
+def extract_material_base_image(mat):
+    """精准沿 Material Output -> Shader -> Color 连线逆向提取 Base 贴图"""
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return None
+    wiring = inspect_mmd_material_wiring(mat)
+    if wiring["base_img"] is not None:
+        return wiring["base_img"]
+
+    nodes = mat.node_tree.nodes
+    active_out = _get_active_output_node(nodes)
+    surf = active_out.inputs.get("Surface") if active_out else None
+    if surf and surf.is_linked:
+        return None
+
     for node in nodes:
         if node.type == "TEX_IMAGE" and node.image and not getattr(node, "mute", False):
             if node.name.lower().startswith(_NON_BASE_NODE_PREFIXES):
@@ -206,7 +440,7 @@ def _has_token(text: str, pattern: str) -> bool:
 
 
 def classify_material_role(mat_name: str, img_name: str = "") -> str:
-    """结合材质名与贴图名，识别 ZZZ / 星穹铁道 / 原神等 MMD 简/繁/日/英材质角色"""
+    """结合材质名与贴图名，识别 ZZZ / 星穹铁道 / 原神 / 鸣潮等 MMD 简/繁/日/英材质角色"""
     m = _clean_blender_suffix(mat_name)
     i = _clean_blender_suffix(img_name)
     s = f"{m} {i}"

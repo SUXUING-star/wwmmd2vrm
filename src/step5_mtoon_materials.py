@@ -4,8 +4,16 @@ import json
 import os
 
 import bpy
+import numpy as np
 
-from step0_mat_map import classify_material_role, extract_material_base_image
+from step0_mat_map import (
+    classify_material_role,
+    inspect_mmd_material_wiring,
+)
+from step4_bake_texture import (
+    is_plus_overlay_material,
+    normalize_texture_dirs,
+)
 
 DOUBLE_SIDED_KEYWORDS = (
     "skirt",
@@ -30,10 +38,6 @@ DOUBLE_SIDED_KEYWORDS = (
     "絲帶",
     "带",
     "帶",
-    "纽",
-    "紐",
-    "吊带",
-    "ストラップ",
     "sleeve",
     "袖",
     "frill",
@@ -52,136 +56,238 @@ DOUBLE_SIDED_KEYWORDS = (
     "褲",
     "cloth",
     "衣",
-    "饰",
-    "飾",
-    "链",
-    "鏈",
-    "穗",
-    "佩",
-    "挂",
-    "掛",
-    "羽",
-    "翼",
-    "hair",
-    "bangs",
-    "发",
-    "髮",
-    "髪",
-    "piao",
-    "ornament",
-    "accessory",
-    "pendant",
-)
-
-ACCESSORY_OVERLAY_KEYWORDS = (
-    "饰",
-    "飾",
-    "带",
-    "帶",
-    "链",
-    "鏈",
-    "穗",
-    "佩",
-    "挂",
-    "掛",
-    "纽",
-    "紐",
-    "ribbon",
-    "strap",
-    "piao",
-    "pendant",
-    "accessory",
-    "ornament",
-    "brooch",
-    "badge",
-    "necklace",
-    "earring",
-    "ring",
-    "charm",
-    "tassel",
-    "tie",
-    "bow",
 )
 
 
-def is_double_sided_material(mat_name: str, role: str) -> bool:
-    """强制对饰品、飘带、挂件、裙子、薄片布料、头发、睫毛等单层网格开启双面渲染"""
+def is_double_sided_material(
+    mat_name: str, role: str, is_orig_double_sided: bool
+) -> bool:
+    if is_orig_double_sided:
+        return True
     if role in ("lash_brow", "fx_overlay", "cutout_cloth", "hair"):
         return True
     low = mat_name.lower()
     return any(kw in low for kw in DOUBLE_SIDED_KEYWORDS)
 
 
-def load_baked_img(texture_dir, filename, colorspace="sRGB"):
-    if not texture_dir or not filename:
+def load_baked_img(texture_dirs, filename, colorspace="sRGB"):
+    if not texture_dirs or not filename:
         return None
-    fpath = os.path.join(texture_dir, "vrm_temp_baked", filename)
-    if not os.path.exists(fpath):
-        fpath = os.path.join(texture_dir, filename)
-    if os.path.exists(fpath):
-        img = bpy.data.images.load(fpath, check_existing=True)
-        try:
-            img.colorspace_settings.name = colorspace
-        except Exception:
-            pass
-        img.pack()
-        return img
+    if isinstance(texture_dirs, str):
+        texture_dirs = [texture_dirs]
+
+    for td in texture_dirs:
+        for fpath in (
+            os.path.join(td, "vrm_temp_baked", filename),
+            os.path.join(td, filename),
+        ):
+            if os.path.exists(fpath):
+                bname = os.path.basename(fpath)
+                img = bpy.data.images.get(bname)
+                if img is not None:
+                    if img.filepath != fpath or not img.has_data:
+                        img.filepath = fpath
+                        try:
+                            img.reload()
+                        except Exception:
+                            pass
+                else:
+                    img = bpy.data.images.load(fpath, check_existing=True)
+                try:
+                    img.colorspace_settings.name = colorspace
+                except Exception:
+                    pass
+                try:
+                    img.pack()
+                except Exception:
+                    pass
+                return img
     return None
 
 
-def extract_mmd_or_bsdf_props(mat):
-    diffuse = (1.0, 1.0, 1.0)
-    alpha = 1.0
-    double_sided = True
+def resolve_untextured_color(diffuse_rgb, ambient_rgb, role):
+    dr, dg, db = diffuse_rgb
+    ar, ag, ab = ambient_rgb
+    if max(dr, dg, db) <= 0.02:
+        if max(ar, ag, ab) <= 0.05 or role in ("lash_brow",):
+            return (dr, dg, db)
+        return (min(1.0, ar), min(1.0, ag), min(1.0, ab))
 
-    mmd_mat = getattr(mat, "mmd_material", None)
-    if mmd_mat:
-        try:
-            dc = mmd_mat.diffuse_color
-            diffuse = (float(dc[0]), float(dc[1]), float(dc[2]))
-            alpha = float(mmd_mat.alpha)
-            double_sided = bool(mmd_mat.is_double_sided)
-            return diffuse, alpha, double_sided
-        except Exception:
-            pass
-
-    if mat.use_nodes and mat.node_tree:
-        for node in mat.node_tree.nodes:
-            if node.type == "BSDF_PRINCIPLED":
-                bc = node.inputs.get("Base Color")
-                if bc and not bc.is_linked:
-                    c = bc.default_value
-                    diffuse = (float(c[0]), float(c[1]), float(c[2]))
-                al = node.inputs.get("Alpha")
-                if al and not al.is_linked:
-                    alpha = float(al.default_value)
-                break
-
-    return diffuse, alpha, double_sided
+    return (
+        min(1.0, dr + ar * 0.5),
+        min(1.0, dg + ag * 0.5),
+        min(1.0, db + ab * 0.5),
+    )
 
 
-def get_shade_tint_tuple(role):
-    if role in ("face", "skin"):
-        return (0.93, 0.78, 0.75)
-    if role in ("eye", "fx_overlay"):
+def get_shade_tint_tuple(shading_role):
+    if shading_role in ("face", "skin"):
+        return (0.92, 0.76, 0.74)
+    if shading_role in ("eye", "fx_overlay"):
         return (0.95, 0.94, 0.97)
-    if role == "hair":
-        return (0.76, 0.73, 0.84)
-    return (0.77, 0.76, 0.84)
+    if shading_role == "hair":
+        return (0.80, 0.78, 0.85)
+    if shading_role == "metal":
+        return (0.76, 0.78, 0.85)
+    if shading_role == "mouth_inner":
+        return (0.86, 0.75, 0.75)
+    return (0.80, 0.78, 0.85)
+
+
+def is_cosmetic_blush_overlay(mat_name: str, img_name: str = "") -> bool:
+    s = f"{mat_name} {img_name}".lower()
+    return any(
+        kw in s
+        for kw in (
+            "颜赤",
+            "顔赤",
+            "顏赤",
+            "赤面",
+            "腮红",
+            "腮紅",
+            "红晕",
+            "紅暈",
+            "脸红",
+            "臉紅",
+            "cheek",
+            "blush",
+            "颜+",
+            "顔+",
+            "顏+",
+        )
+    )
+
+
+def describe_original_nodes(mat):
+    """在 MToon 覆写节点前记录原始贴图/UV插槽/输出连线"""
+    if not mat or not mat.use_nodes or not mat.node_tree:
+        return "no_nodes"
+    parts = []
+    for n in mat.node_tree.nodes:
+        if n.type == "TEX_IMAGE":
+            vec_src = ""
+            v_inp = n.inputs.get("Vector")
+            if v_inp and v_inp.is_linked:
+                lk = v_inp.links[0]
+                vec_src = f"<-{lk.from_node.name}.{lk.from_socket.name}"
+            outs = []
+            for out_s in n.outputs:
+                for lk in out_s.links:
+                    outs.append(f"{out_s.name}->{lk.to_node.name}.{lk.to_socket.name}")
+            out_str = f" [{';'.join(outs)}]" if outs else ""
+            parts.append(
+                f"IMG[{n.name}:{n.image.name if n.image else 'None'}{vec_src}{out_str}]"
+            )
+    return ", ".join(parts) or "empty"
+
+
+def inspect_img_alpha_stats(img):
+    if not img or not img.has_data or img.size[0] <= 0 or img.size[1] <= 0:
+        return "no_data"
+    try:
+        arr = np.array(img.pixels[:], dtype=np.float32).reshape((-1, 4))
+        a = arr[:, 3]
+        return f"maxA={float(np.max(a)):.2f}, pct(A>0.1)={float(np.mean(a > 0.1)) * 100:.1f}%"
+    except Exception:
+        return "err"
+
+
+def collect_mesh_slot_stats():
+    """统计每个材质在网格上的面数、反面法线比例、UV层以及 Y 深度/法线极值"""
+    stats = {}
+    for obj in bpy.data.objects:
+        if obj.type != "MESH" or not obj.data or not obj.data.polygons:
+            continue
+        mesh = obj.data
+        uv_names = [uv.name for uv in mesh.uv_layers] if mesh.uv_layers else []
+        has_cn = hasattr(mesh, "corner_normals")
+        cn_list = mesh.corner_normals if has_cn else None
+
+        for s_idx, m in enumerate(mesh.materials):
+            if not m:
+                continue
+            f_cnt = 0
+            flip_cnt = 0
+            sum_y = 0.0
+            sum_ny = 0.0
+            min_y = 1e9
+            max_y = -1e9
+            min_ny = 1e9
+            max_ny = -1e9
+            for poly in mesh.polygons:
+                if poly.material_index != s_idx:
+                    continue
+                f_cnt += 1
+                cy = poly.center.y
+                sum_y += cy
+                if cy < min_y:
+                    min_y = cy
+                if cy > max_y:
+                    max_y = cy
+                p_no = poly.normal
+                ny = p_no.y
+                sum_ny += ny
+                if ny < min_ny:
+                    min_ny = ny
+                if ny > max_ny:
+                    max_ny = ny
+                if cn_list is not None and p_no.length_squared > 1e-12:
+                    for l_idx in poly.loop_indices:
+                        if p_no.dot(cn_list[l_idx].vector) < -0.1:
+                            flip_cnt += 1
+                            break
+            prev = stats.get(
+                m.name,
+                {
+                    "faces": 0,
+                    "flips": 0,
+                    "uvs": uv_names,
+                    "sum_y": 0.0,
+                    "sum_ny": 0.0,
+                    "min_y": 1e9,
+                    "max_y": -1e9,
+                    "min_ny": 1e9,
+                    "max_ny": -1e9,
+                },
+            )
+            prev["faces"] += f_cnt
+            prev["flips"] += flip_cnt
+            prev["sum_y"] += sum_y
+            prev["sum_ny"] += sum_ny
+            prev["min_y"] = min(prev["min_y"], min_y)
+            prev["max_y"] = max(prev["max_y"], max_y)
+            prev["min_ny"] = min(prev["min_ny"], min_ny)
+            prev["max_ny"] = max(prev["max_ny"], max_ny)
+            stats[m.name] = prev
+
+    for st in stats.values():
+        denom = max(1, st["faces"])
+        st["avg_y"] = st["sum_y"] / denom
+        st["avg_ny"] = st["sum_ny"] / denom
+        if st["faces"] == 0:
+            st["min_y"] = st["max_y"] = st["min_ny"] = st["max_ny"] = 0.0
+    return stats
 
 
 def run(texture_dir):
-    print(">>> [步骤 5] 绑定 VRM MToon 1.0 材质...")
+    print(">>> [步骤 5] 根据 MMD 真实节点接线绑定 VRM MToon 1.0 材质...")
+    tex_dirs = normalize_texture_dirs(texture_dir)
 
     manifest = {}
-    if texture_dir:
-        m_path = os.path.join(texture_dir, "vrm_temp_baked", "ww_bake_manifest.json")
-        if os.path.exists(m_path):
-            with open(m_path, "r", encoding="utf-8") as f:
-                manifest = json.load(f)
+    for td in tex_dirs:
+        for fname in ("ww_bake_manifest.json", "zzz_bake_manifest.json"):
+            m_path = os.path.join(td, "vrm_temp_baked", fname)
+            if os.path.exists(m_path):
+                with open(m_path, "r", encoding="utf-8") as f:
+                    manifest = json.load(f)
+                break
+        if manifest:
+            break
 
+    mesh_stats = collect_mesh_slot_stats()
     converted = 0
     total = 0
+    loaded_cache = {}
 
     for mat in bpy.data.materials:
         if not mat or getattr(mat, "users", 0) == 0:
@@ -190,16 +296,80 @@ def run(texture_dir):
             continue
         total += 1
 
-        orig_img = extract_material_base_image(mat)
-        diffuse_rgb, mat_alpha, is_double_sided = extract_mmd_or_bsdf_props(mat)
-        orig_img_name = orig_img.name if orig_img else ""
-        role = classify_material_role(mat.name, orig_img_name)
-        mat_name_low = mat.name.lower()
-        is_accessory = any(kw in mat_name_low for kw in ACCESSORY_OVERLAY_KEYWORDS)
+        orig_nodes_desc = describe_original_nodes(mat)
+        orig_overlap = getattr(
+            mat, "use_transparency_overlap", getattr(mat, "show_transparent_back", None)
+        )
+        wiring = inspect_mmd_material_wiring(mat)
+        orig_img = wiring["base_img"]
+        sphere_type = wiring["sphere_type"]
+        if not orig_img and wiring["sphere_img"] is not None:
+            sph_role = classify_material_role(mat.name, wiring["sphere_img"].name)
+            if sphere_type == "3" or sph_role in ("eye", "fx_overlay"):
+                orig_img = wiring["sphere_img"]
 
-        info = manifest.get(orig_img_name, {})
-        lit_img = load_baked_img(texture_dir, info.get("lit"), "sRGB") or orig_img
-        emissive_img = load_baked_img(texture_dir, info.get("emissive"), "sRGB")
+        orig_img_name = orig_img.name if orig_img else ""
+        diffuse_rgb = wiring["diffuse"]
+        ambient_rgb = wiring["ambient"]
+        mat_alpha = wiring["alpha"]
+        is_double_sided = wiring["double_sided"]
+        orig_blend = wiring["blend_method"] or wiring["surface_method"] or "None"
+        sph_img_name = wiring["sphere_img"].name if wiring["sphere_img"] else "None"
+
+        role = classify_material_role(mat.name, orig_img_name)
+        shading_role = "face" if role in ("face", "skin") else role
+
+        info = manifest.get(f"mat::{mat.name}", {})
+        is_dead_spa = bool(info.get("is_dead_spa_overlay", False))
+        is_plus = is_plus_overlay_material(mat.name, orig_img_name)
+
+        is_blush = is_cosmetic_blush_overlay(mat.name, orig_img_name)
+        is_mmd_hidden = (mat_alpha <= 0.001) and not is_blush and role != "fx_overlay"
+        is_black_add_shell = (
+            sphere_type == "2"
+            and max(diffuse_rgb) <= 0.05
+            and max(ambient_rgb) <= 0.05
+            and not (role in ("eye", "fx_overlay") and orig_img is not None)
+        )
+        is_no_tex_plus_spa = is_plus and (orig_img is None)
+        hide_overlay = (
+            is_dead_spa or is_mmd_hidden or is_black_add_shell or is_no_tex_plus_spa
+        )
+
+        if (
+            not hide_overlay
+            and is_blush
+            and info.get("has_alpha", False)
+            and mat_alpha <= 0.05
+        ):
+            eff_alpha = 1.0
+        else:
+            eff_alpha = 0.0 if hide_overlay else mat_alpha
+
+        lit_fname = info.get("lit")
+        if lit_fname:
+            if lit_fname not in loaded_cache:
+                loaded_cache[lit_fname] = load_baked_img(tex_dirs, lit_fname, "sRGB")
+            lit_img = loaded_cache[lit_fname]
+        else:
+            lit_img = None
+
+        if lit_img is None and orig_img is not None:
+            if not orig_img.has_data or orig_img.size[0] <= 0 or orig_img.size[1] <= 0:
+                try:
+                    orig_img.reload()
+                except Exception:
+                    pass
+            if orig_img.has_data and orig_img.size[0] > 0 and orig_img.size[1] > 0:
+                lit_img = orig_img
+
+        emi_fname = info.get("emissive")
+        if emi_fname:
+            if emi_fname not in loaded_cache:
+                loaded_cache[emi_fname] = load_baked_img(tex_dirs, emi_fname, "sRGB")
+            emissive_img = loaded_cache[emi_fname]
+        else:
+            emissive_img = None
 
         ext = getattr(mat, "vrm_addon_extension", None)
         if ext is None or not hasattr(ext, "mtoon1"):
@@ -208,91 +378,183 @@ def run(texture_dir):
 
         mat.use_nodes = True
         gltf = ext.mtoon1
+        if gltf.enabled and mat.node_tree and mat.node_tree.nodes.get("mmd_shader"):
+            gltf.enabled = False
         gltf.enabled = True
 
-        # 🔑 1. 强制对饰品/飘带/下摆/头发开启双面渲染，杜绝背面向摄影机时透视消失
-        final_double_sided = is_double_sided or is_double_sided_material(mat.name, role)
+        final_double_sided = is_double_sided_material(mat.name, role, is_double_sided)
         gltf.double_sided = final_double_sided
         if hasattr(mat, "use_backface_culling"):
             mat.use_backface_culling = not final_double_sided
 
-        if lit_img:
+        if hide_overlay:
+            gltf.pbr_metallic_roughness.base_color_factor = (0.0, 0.0, 0.0, 0.0)
+            gltf.pbr_metallic_roughness.base_color_texture.index.source = None
+        elif lit_img:
             try:
                 lit_img.pack()
             except Exception:
                 pass
-            r, g, b = diffuse_rgb if max(diffuse_rgb) > 0.02 else (1.0, 1.0, 1.0)
-            gltf.pbr_metallic_roughness.base_color_factor = (r, g, b, mat_alpha)
+            if max(diffuse_rgb) > 0.05:
+                gltf.pbr_metallic_roughness.base_color_factor = (
+                    1.0,
+                    1.0,
+                    1.0,
+                    eff_alpha,
+                )
+            else:
+                ur, ug, ub = resolve_untextured_color(diffuse_rgb, ambient_rgb, role)
+                factor = 1.0 if max(ur, ug, ub) <= 0.05 else max(ur, ug, ub)
+                gltf.pbr_metallic_roughness.base_color_factor = (
+                    factor,
+                    factor,
+                    factor,
+                    eff_alpha,
+                )
             gltf.pbr_metallic_roughness.base_color_texture.index.source = lit_img
         else:
-            r, g, b = diffuse_rgb
-            gltf.pbr_metallic_roughness.base_color_factor = (r, g, b, mat_alpha)
+            ur, ug, ub = resolve_untextured_color(diffuse_rgb, ambient_rgb, role)
+            gltf.pbr_metallic_roughness.base_color_factor = (ur, ug, ub, eff_alpha)
+            gltf.pbr_metallic_roughness.base_color_texture.index.source = None
 
-        if emissive_img:
+        if emissive_img and not hide_overlay:
             gltf.emissive_texture.index.source = emissive_img
             gltf.emissive_factor = (1.0, 1.0, 1.0)
         else:
+            gltf.emissive_texture.index.source = None
             gltf.emissive_factor = (0.0, 0.0, 0.0)
 
         suggested_alpha = info.get("alpha_mode", "OPAQUE")
-        if mat_alpha < 0.99 or role == "fx_overlay" or suggested_alpha == "BLEND":
-            gltf.alpha_mode = "BLEND"
-        elif (role in ("lash_brow", "cutout_cloth") or is_accessory) and (
-            suggested_alpha == "MASK" or info.get("has_alpha")
+        uv_min_a = info.get("uv_min_a", 1.0)
+        uv_has_alpha = bool(info.get("has_alpha", False)) and (uv_min_a < 0.98)
+
+        # 隐藏层直接走 MASK (alpha=0 < 0.5 硬裁剪丢弃)，彻底杜绝 EEVEE 深度预通遮挡后方眼瞳/高光
+        if hide_overlay:
+            gltf.alpha_mode = "MASK"
+            gltf.alpha_cutoff = 0.5
+        elif (
+            eff_alpha < 0.99
+            or is_blush
+            or (suggested_alpha == "BLEND" and uv_has_alpha)
+            or (wiring["uses_transparent_bsdf"] and uv_has_alpha)
         ):
+            gltf.alpha_mode = "BLEND"
+        elif suggested_alpha == "MASK" and uv_has_alpha:
             gltf.alpha_mode = "MASK"
             gltf.alpha_cutoff = 0.5
         else:
             gltf.alpha_mode = "OPAQUE"
 
-        # 🔑 2. Z-Write & 渲染队列 (Render Queue) 关键修复：彻底解决物理在前、视觉在内的 GPU 穿透 Bug！
-        mtoon = gltf.extensions.vrmc_materials_mtoon
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = (
+                "BLENDED" if gltf.alpha_mode == "BLEND" else "DITHERED"
+            )
         if gltf.alpha_mode == "BLEND":
-            # 核心：长饰品、飘带、布料、头发开启 Z-Write 强行写入 GPU 深度缓冲区！
-            # 只有面部贴花/腮红/眼影/泪区 (fx_overlay) 才关闭 Z-Write
-            mtoon.transparent_with_z_write = role != "fx_overlay" and mat_alpha > 0.05
+            if hasattr(mat, "use_transparency_overlap"):
+                mat.use_transparency_overlap = True
+            if hasattr(mat, "show_transparent_back"):
+                mat.show_transparent_back = True
 
-            # 核心：根据材质层级指定渲染队列 Render Queue Offset
-            # OPAQUE/MASK = 0
-            # BLEND 基础服装/皮肤 = 1
-            # BLEND 长饰品/飘带/肩带/挂件 = 3 (优先于衣服渲染，强行压在衣服前)
-            # BLEND 脸部贴画/眼部特效 = 5
-            if role == "fx_overlay":
-                mtoon.render_queue_offset_number = 5
-            elif is_accessory or role in ("cutout_cloth", "lash_brow"):
+        mtoon = gltf.extensions.vrmc_materials_mtoon
+        is_shining_add = (
+            sphere_type == "2" or wiring["uses_additive_shader"]
+        ) and not hide_overlay
+
+        if gltf.alpha_mode == "BLEND":
+            mtoon.transparent_with_z_write = (
+                not hide_overlay
+                and not is_shining_add
+                and role not in ("fx_overlay", "eye")
+                and not is_blush
+                and eff_alpha >= 0.95
+                and uv_min_a >= 0.95
+            )
+            eye_comb = f"{mat.name} {orig_img_name}".lower()
+            if role == "fx_overlay" or is_blush:
+                mtoon.render_queue_offset_number = 4
+            elif role == "eye" and any(k in eye_comb for k in ("目2", "eye2")):
                 mtoon.render_queue_offset_number = 3
+            elif role == "eye" and any(k in eye_comb for k in ("瞳", "iris", "hitomi")):
+                mtoon.render_queue_offset_number = 2
+            elif is_shining_add or is_plus:
+                mtoon.render_queue_offset_number = 2
             else:
                 mtoon.render_queue_offset_number = 1
         else:
             mtoon.transparent_with_z_write = False
             mtoon.render_queue_offset_number = 0
 
-        tint = get_shade_tint_tuple(role)
-        if lit_img:
+        tint = get_shade_tint_tuple(shading_role)
+        if hide_overlay:
+            mtoon.shade_multiply_texture.index.source = None
+            mtoon.shade_color_factor = (0.0, 0.0, 0.0)
+        elif lit_img:
             mtoon.shade_multiply_texture.index.source = lit_img
-        mtoon.shade_color_factor = (r * tint[0], g * tint[1], b * tint[2])
+            mtoon.shade_color_factor = (0.94, 0.92, 0.92) if is_shining_add else tint
+        else:
+            ur, ug, ub = resolve_untextured_color(diffuse_rgb, ambient_rgb, role)
+            mtoon.shade_multiply_texture.index.source = None
+            mtoon.shade_color_factor = (ur * tint[0], ug * tint[1], ub * tint[2])
 
-        if role in ("face", "skin"):
-            mtoon.shading_shift_factor = 0.10
-            mtoon.shading_toony_factor = 0.25
-            mtoon.gi_equalization_factor = 0.88
-        elif role in ("eye", "fx_overlay"):
+        if shading_role in ("face", "skin"):
+            mtoon.shading_shift_factor = 0.12
+            mtoon.shading_toony_factor = 0.22
+            mtoon.gi_equalization_factor = 0.90
+        elif shading_role in ("eye", "fx_overlay"):
             mtoon.shading_shift_factor = 0.0
             mtoon.shading_toony_factor = 0.15
             mtoon.gi_equalization_factor = 0.95
-        elif role == "hair":
+        elif shading_role == "hair":
             mtoon.shading_shift_factor = 0.0
-            mtoon.shading_toony_factor = 0.50
+            mtoon.shading_toony_factor = 0.55
             mtoon.gi_equalization_factor = 0.75
+        elif shading_role == "metal" or is_shining_add:
+            mtoon.shading_shift_factor = 0.0
+            mtoon.shading_toony_factor = 0.60
+            mtoon.gi_equalization_factor = 0.70
         else:
-            mtoon.shading_shift_factor = 0.02
-            mtoon.shading_toony_factor = 0.40
+            mtoon.shading_shift_factor = 0.05
+            mtoon.shading_toony_factor = 0.38
             mtoon.gi_equalization_factor = 0.80
 
         mtoon.outline_width_mode = "none"
         if mat.node_tree:
             mat.node_tree.update_tag()
+
+        st = mesh_stats.get(
+            mat.name,
+            {
+                "faces": 0,
+                "flips": 0,
+                "uvs": [],
+                "avg_y": 0.0,
+                "avg_ny": 0.0,
+                "min_y": 0.0,
+                "max_y": 0.0,
+                "min_ny": 0.0,
+                "max_ny": 0.0,
+            },
+        )
+        print(
+            f"   🎨 [MMD诊断] {mat.name}({role}) | img={orig_img_name or 'None'}, sph={sphere_type}({sph_img_name}), hide={hide_overlay}(a={mat_alpha:.2f}) | "
+            f"orig_b={orig_blend}, mmd_ds={is_double_sided}, amb=({ambient_rgb[0]:.2f},{ambient_rgb[1]:.2f},{ambient_rgb[2]:.2f}) | "
+            f"uv_RGB={info.get('uv_rgb')}, uv_A=[{info.get('uv_min_a', 1):.2f}..{info.get('uv_mean_a', 1):.2f}] | "
+            f"faces={st['faces']}, flips={st['flips']}, uvs={st['uvs']} -> {gltf.alpha_mode}(q={mtoon.render_queue_offset_number})"
+        )
+        if role in ("eye", "fx_overlay"):
+            px_stat = inspect_img_alpha_stats(lit_img)
+            print(
+                f"      👁️ [眼部深检] {mat.name} | orig_overlap={orig_overlap} | baked_px=({px_stat}) | "
+                f"y=[{st['min_y']:.5f}..{st['max_y']:.5f}] avg={st['avg_y']:.5f} | {orig_nodes_desc}"
+            )
         converted += 1
+
+    for img in list(bpy.data.images):
+        if not img.has_data or img.size[0] <= 0 or img.size[1] <= 0:
+            try:
+                bpy.data.images.remove(img, do_unlink=True)
+            except Exception:
+                pass
 
     try:
         bpy.ops.outliner.orphans_purge(
