@@ -11,6 +11,7 @@ from step0_mat_map import (
     inspect_mmd_material_wiring,
 )
 from step4_bake_texture import (
+    get_baked_temp_dir,
     is_plus_overlay_material,
     is_sclera_material,
     normalize_texture_dirs,
@@ -127,16 +128,16 @@ def is_double_sided_material(
     return any(kw in low for kw in DOUBLE_SIDED_KEYWORDS)
 
 
-def load_baked_img(texture_dirs, filename, colorspace="sRGB"):
-    if not texture_dirs or not filename:
+def load_baked_img(search_dirs, filename, colorspace="sRGB"):
+    if not search_dirs or not filename:
         return None
-    if isinstance(texture_dirs, str):
-        texture_dirs = [texture_dirs]
+    if isinstance(search_dirs, str):
+        search_dirs = [search_dirs]
 
-    for td in texture_dirs:
+    for td in search_dirs:
         for fpath in (
-            os.path.join(td, "vrm_temp_baked", filename),
             os.path.join(td, filename),
+            os.path.join(td, "vrm_temp_baked", filename),
         ):
             if os.path.exists(fpath):
                 bname = os.path.basename(fpath)
@@ -216,7 +217,6 @@ def is_cosmetic_blush_overlay(mat_name: str, img_name: str = "") -> bool:
 
 
 def describe_original_nodes(mat):
-    """在 MToon 覆写节点前记录原始贴图/UV插槽/输出连线"""
     if not mat or not mat.use_nodes or not mat.node_tree:
         return "no_nodes"
     parts = []
@@ -250,7 +250,6 @@ def inspect_img_alpha_stats(img):
 
 
 def collect_mesh_slot_stats():
-    """统计每个材质在网格上的面数、反面法线比例、UV层以及 Y 深度/法线极值"""
     stats = {}
     for obj in bpy.data.objects:
         if obj.type != "MESH" or not obj.data or not obj.data.polygons:
@@ -326,17 +325,24 @@ def collect_mesh_slot_stats():
     return stats
 
 
-def run(texture_dir):
+def run(texture_dir=None):
     print(">>> [步骤 5] 根据 MMD 真实节点接线绑定 VRM MToon 1.0 材质...")
+    temp_dir = get_baked_temp_dir(texture_dir)
     tex_dirs = normalize_texture_dirs(texture_dir)
+    search_dirs = [temp_dir] + [d for d in tex_dirs if d != temp_dir]
 
     manifest = {}
-    for td in tex_dirs:
+    for base in search_dirs:
         for fname in ("ww_bake_manifest.json", "zzz_bake_manifest.json"):
-            m_path = os.path.join(td, "vrm_temp_baked", fname)
-            if os.path.exists(m_path):
-                with open(m_path, "r", encoding="utf-8") as f:
-                    manifest = json.load(f)
+            for m_path in (
+                os.path.join(base, fname),
+                os.path.join(base, "vrm_temp_baked", fname),
+            ):
+                if os.path.exists(m_path):
+                    with open(m_path, "r", encoding="utf-8") as f:
+                        manifest = json.load(f)
+                    break
+            if manifest:
                 break
         if manifest:
             break
@@ -411,7 +417,7 @@ def run(texture_dir):
         lit_fname = info.get("lit")
         if lit_fname:
             if lit_fname not in loaded_cache:
-                loaded_cache[lit_fname] = load_baked_img(tex_dirs, lit_fname, "sRGB")
+                loaded_cache[lit_fname] = load_baked_img(search_dirs, lit_fname, "sRGB")
             lit_img = loaded_cache[lit_fname]
         else:
             lit_img = None
@@ -428,7 +434,7 @@ def run(texture_dir):
         emi_fname = info.get("emissive")
         if emi_fname:
             if emi_fname not in loaded_cache:
-                loaded_cache[emi_fname] = load_baked_img(tex_dirs, emi_fname, "sRGB")
+                loaded_cache[emi_fname] = load_baked_img(search_dirs, emi_fname, "sRGB")
             emissive_img = loaded_cache[emi_fname]
         else:
             emissive_img = None
@@ -493,11 +499,10 @@ def run(texture_dir):
         uv_semi = info.get("uv_semi", 0.0)
         uv_has_alpha = bool(info.get("has_alpha", False)) and (uv_min_a < 0.98)
 
-        # 隐藏层直接走 MASK (alpha=0 < 0.5 硬裁剪丢弃)，彻底杜绝 EEVEE 深度预通遮挡后方眼瞳/高光
         if hide_overlay:
             gltf.alpha_mode = "MASK"
             gltf.alpha_cutoff = 0.5
-        elif is_sclera and eff_alpha >= 0.99 and uv_mean_a >= 0.95 and uv_semi <= 0.08:
+        elif is_sclera and eff_alpha >= 0.99 and uv_mean_a >= 0.95 and uv_semi <= 0.35:
             gltf.alpha_mode = "OPAQUE"
         elif (
             eff_alpha < 0.99
@@ -517,13 +522,14 @@ def run(texture_dir):
         else:
             gltf.alpha_mode = "OPAQUE"
 
-        # 极高透明度的叠加高光层（如 MI_Bangs1+ uv_A=0.01、MI_Hair1+ uv_A=0.00）严禁写深度，
-        # 否则 99% 全透明像素会变成隐形 Z-buffer 墙遮挡后方物体；实体/半实体的饰品飘带正常开 Z-Write 并用 q=3
+        # 严格对齐原版 ww 生产环境有效逻辑：
+        # 1. 所有布料/饰品/飘带/cutout_cloth 的 BLEND 层一律开启 transparent_with_z_write = True，并给 q = 3；
+        # 2. 只有 fx_overlay / blush / eye 及 95%+ 全空的高光壳（MI_Bangs1+ / MI_Hair1+）关闭 Z-Write
         mtoon = gltf.extensions.vrmc_materials_mtoon
         is_shining_add = (
             sphere_type == "2" or wiring["uses_additive_shader"]
         ) and not hide_overlay
-        is_ultra_transparent_plus = is_plus and (uv_mean_a < 0.15)
+        is_ultra_transparent_plus = is_plus and (uv_mean_a < 0.05)
 
         if gltf.alpha_mode == "BLEND":
             mtoon.transparent_with_z_write = (
@@ -534,18 +540,26 @@ def run(texture_dir):
                 and eff_alpha > 0.05
             )
             eye_comb = f"{mat.name} {orig_img_name}".lower()
-            if role == "fx_overlay" or is_blush:
-                mtoon.render_queue_offset_number = 5
-            elif role == "eye" and any(k in eye_comb for k in ("目2", "eye2")):
-                mtoon.render_queue_offset_number = 3
-            elif is_accessory or role in ("cutout_cloth", "lash_brow"):
-                mtoon.render_queue_offset_number = 3
-            elif role == "eye" and any(k in eye_comb for k in ("瞳", "iris", "hitomi")):
-                mtoon.render_queue_offset_number = 2
-            elif is_shining_add or is_plus:
-                mtoon.render_queue_offset_number = 2
+            if mtoon.transparent_with_z_write:
+                # VRM 1.0 规范：transparentWithZWrite=True 时 renderQueueOffsetNumber 范围为 [0, +9]
+                if is_accessory or role in ("cutout_cloth", "lash_brow"):
+                    mtoon.render_queue_offset_number = 3
+                elif is_shining_add or is_plus:
+                    mtoon.render_queue_offset_number = 2
+                else:
+                    mtoon.render_queue_offset_number = 1
             else:
-                mtoon.render_queue_offset_number = 1
+                # VRM 1.0 规范：transparentWithZWrite=False 时 renderQueueOffsetNumber 范围为 [-9, 0]（0 最靠前）
+                if role == "fx_overlay" or is_blush:
+                    mtoon.render_queue_offset_number = 0
+                elif role == "eye" and any(k in eye_comb for k in ("目2", "eye2")):
+                    mtoon.render_queue_offset_number = -1
+                elif role == "eye" and any(
+                    k in eye_comb for k in ("瞳", "iris", "hitomi")
+                ):
+                    mtoon.render_queue_offset_number = -2
+                else:
+                    mtoon.render_queue_offset_number = -3
         else:
             mtoon.transparent_with_z_write = False
             mtoon.render_queue_offset_number = 0
@@ -573,7 +587,6 @@ def run(texture_dir):
             mtoon.shade_color_factor = (ur * tint[0], ug * tint[1], ub * tint[2])
 
         if is_sclera and not hide_overlay:
-            # 眼白不吃侧面法线夹角与阴影突变，保持各个视角干净透亮
             mtoon.shade_color_factor = (0.98, 0.98, 0.99)
             mtoon.shading_shift_factor = 1.0
             mtoon.shading_toony_factor = 0.90
@@ -620,7 +633,7 @@ def run(texture_dir):
         print(
             f"   🎨 [MMD诊断] {mat.name}({role}) | img={orig_img_name or 'None'}, sph={sphere_type}({sph_img_name}), hide={hide_overlay}(a={mat_alpha:.2f}) | "
             f"orig_b={orig_blend}, mmd_ds={is_double_sided}, acc={is_accessory}, sclera={is_sclera}, amb=({ambient_rgb[0]:.2f},{ambient_rgb[1]:.2f},{ambient_rgb[2]:.2f}) | "
-            f"uv_RGB={info.get('uv_rgb')}, uv_A=[{info.get('uv_min_a', 1):.2f}..{info.get('uv_mean_a', 1):.2f}] | "
+            f"uv_RGB={info.get('uv_rgb')}, uv_A=[{info.get('uv_min_a', 1):.2f}..{info.get('uv_mean_a', 1):.2f}], semi={uv_semi:.2f} | "
             f"faces={st['faces']}, flips={st['flips']}, uvs={st['uvs']} -> {gltf.alpha_mode}(z={mtoon.transparent_with_z_write}, q={mtoon.render_queue_offset_number})"
         )
         if role in ("eye", "fx_overlay") or is_sclera:

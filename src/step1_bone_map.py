@@ -20,7 +20,7 @@ GARBAGE_BONE_KEYWORDS = [
     "指先",
 ]
 
-PHYSICS_SPRING_KEYWORDS = (
+_BASE_SPRING_SUBSTRINGS = (
     "hair",
     "bangs",
     "sideburn",
@@ -39,7 +39,6 @@ PHYSICS_SPRING_KEYWORDS = (
     "drape",
     "veil",
     "tassel",
-    "sash",
     "ribbon",
     "cape",
     "frill",
@@ -50,11 +49,11 @@ PHYSICS_SPRING_KEYWORDS = (
     "bust",
     "boob",
     "oppai",
+    "mune",
     "tail",
     "ear",
     "wing",
     "feather",
-    "piao",
     "spring",
     "chain",
     "belt",
@@ -63,12 +62,19 @@ PHYSICS_SPRING_KEYWORDS = (
     "accessory",
     "fur",
     "髪",
+    "髮",
+    "头发",
+    "前发",
+    "后发",
     "发",
     "スカート",
     "リボン",
     "マント",
     "エプロン",
     "裾",
+    "腰布",
+    "前垂",
+    "前掛",
     "袖",
     "胸",
     "尻尾",
@@ -76,14 +82,25 @@ PHYSICS_SPRING_KEYWORDS = (
     "羽",
     "翼",
     "飾",
+    "饰",
     "裙",
     "飘",
+    "穗",
+    "带",
+    "帯",
+)
+
+_PINYIN_SPRING_REGEX = re.compile(
+    r"(?:^|[_\-\s\.\d])(?:qun|piao|liusu|xiu|liuhai|toufa|fa)(?:$|[_\-\s\.\d])",
+    re.IGNORECASE,
 )
 
 
 def is_physics_or_spring_bone(name: str) -> bool:
     low = name.lower()
-    return any(kw in low for kw in PHYSICS_SPRING_KEYWORDS)
+    if any(kw in low for kw in _BASE_SPRING_SUBSTRINGS):
+        return True
+    return bool(_PINYIN_SPRING_REGEX.search(low))
 
 
 FLATTEN_CONTROL_BONES = {
@@ -411,18 +428,40 @@ def build_vrm_humanoid_mappings():
 
 
 def translate_non_ascii_bone_name(orig_name, mmd_name_e=""):
+    """
+    语义优先翻译：严禁将骨骼洗成纯数字（如 '1' / '1_3'）或丢失左右标识导致镜像骨骼冲突！
+    """
     if orig_name.isascii():
         return orig_name
     if mmd_name_e and mmd_name_e.isascii():
         clean_e = re.sub(r"[^a-zA-Z0-9_\-\.]", "_", mmd_name_e).strip("_")
-        if clean_e:
+        if clean_e and not re.match(r"^\d+$", clean_e):
             return clean_e
 
     trans = orig_name.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
     TOKEN_MAP = [
+        # 方位前缀/后缀（最高优先级保住左右对称）
+        ("左", "L_"),
+        ("右", "R_"),
+        ("前", "F_"),
+        ("後", "B_"),
+        ("后", "B_"),
+        ("横", "S_"),
+        ("中", "M_"),
+        ("上", "Up_"),
+        ("下", "Dn_"),
+        ("先", "_Tip"),
+        # 躯干骨
         ("腰キャンセル", "WaistCancel"),
         ("下半身", "Pelvis"),
         ("上半身", "UpperBody"),
+        ("首", "Neck"),
+        ("頭", "Head"),
+        ("头", "Head"),
+        ("胸", "Bust"),
+        ("おっぱい", "Bust"),
+        ("肩", "Shoulder"),
+        # 飘带/布料/饰品
         ("スカート", "Skirt"),
         ("リボン", "Ribbon"),
         ("マント", "Cape"),
@@ -449,37 +488,40 @@ def translate_non_ascii_bone_name(orig_name, mmd_name_e=""):
         ("耳", "Ear"),
         ("翼", "Wing"),
         ("羽", "Feather"),
-        ("胸", "Bust"),
-        ("肩", "Shoulder"),
-        ("腕捩", "ArmTwist"),
-        ("手捩", "HandTwist"),
-        ("両目", "BothEyes"),
-        ("目", "Eye"),
-        ("眼", "Eye"),
-        ("眉", "Brow"),
-        ("口", "Mouth"),
-        ("舌", "Tongue"),
         ("花", "Flower"),
         ("紐", "String"),
         ("帯", "Belt"),
+        ("带", "Ribbon"),
         ("鎖", "Chain"),
+        ("链", "Chain"),
         ("飾り", "Accessory"),
         ("飾", "Accessory"),
-        ("左", "L_"),
-        ("右", "R_"),
-        ("前", "F_"),
-        ("後", "B_"),
-        ("横", "S_"),
-        ("中", "M_"),
-        ("上", "Up_"),
-        ("下", "Dn_"),
-        ("先", "Tip"),
+        ("饰", "Accessory"),
+        ("裙", "Skirt"),
+        ("飘", "Piao"),
+        ("香水瓶", "Perfume"),
+        ("葫芦", "Hulu"),
+        ("结", "Knot"),
+        ("結", "Knot"),
+        ("調整", "Adjust"),
+        ("调整", "Adjust"),
         ("補助", "Aux"),
         ("ダミー", "Dummy"),
     ]
     for jp, en in TOKEN_MAP:
         trans = trans.replace(jp, en)
 
-    trans = re.sub(r"[^\x00-\x7F]+", "_", trans)
+    trans = re.sub(r"[^\x00-\x7F]+", "", trans)
     trans = re.sub(r"_+", "_", trans).strip("_")
-    return trans or "AuxBone"
+
+    # 严禁洗成空字符串、纯数字（如 '1'）导致重命名冲突
+    if not trans or re.match(r"^\d+$", trans):
+        h = abs(hash(orig_name)) % 10000
+        prefix = "Bone"
+        if "左" in orig_name:
+            prefix = "L_Bone"
+        elif "右" in orig_name:
+            prefix = "R_Bone"
+        return f"{prefix}_{trans or h}"
+
+    return trans

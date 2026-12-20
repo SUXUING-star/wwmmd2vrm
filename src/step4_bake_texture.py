@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 
 import bpy
 import numpy as np
@@ -25,17 +26,30 @@ _SUPPORTED_EXTS = (
     ".tif",
     ".tiff",
 )
-_SKIP_TEX_DIRS = {"vrm_temp_baked", "spa", "sph", "toon", "toons", "__pycache__"}
-_EXTRA_TEX_NAMES = {
+_SKIP_TEX_DIRS = {
+    "vrm_temp_baked",
+    "spa",
+    "sph",
+    "toon",
+    "toons",
+    "__pycache__",
+    ".git",
+}
+_PARENT_TEX_KEYWORDS = (
     "tex",
     "texture",
-    "textures",
-    "texture2d",
     "img",
-    "images",
+    "image",
     "map",
-    "maps",
-}
+    "贴图",
+    "貼圖",
+    "纹理",
+    "紋理",
+    "材质",
+    "材質",
+    "图片",
+    "圖片",
+)
 
 
 def _clean_path_basename(path_or_name: str) -> str:
@@ -43,7 +57,29 @@ def _clean_path_basename(path_or_name: str) -> str:
     return os.path.basename(norm)
 
 
-def normalize_texture_dirs(texture_dir_or_dirs):
+def _add_unique_dir(target_list, seen, path, recursive=True):
+    if not path:
+        return
+    abs_d = os.path.abspath(path)
+    if not os.path.isdir(abs_d):
+        return
+    if os.path.basename(abs_d).lower() in _SKIP_TEX_DIRS:
+        return
+    norm = os.path.normcase(abs_d)
+    if norm in seen:
+        return
+    seen.add(norm)
+    target_list.append((abs_d, recursive))
+
+
+def discover_texture_scan_entries(texture_dir_or_dirs=None):
+    entries = []
+    seen = set()
+    blend_dir = bpy.path.abspath("//")
+    blend_dir_abs = (
+        os.path.abspath(blend_dir) if (blend_dir and os.path.isdir(blend_dir)) else ""
+    )
+
     if isinstance(texture_dir_or_dirs, (list, tuple, set)):
         raw_list = [str(x).strip() for x in texture_dir_or_dirs if x and str(x).strip()]
     elif texture_dir_or_dirs:
@@ -51,85 +87,109 @@ def normalize_texture_dirs(texture_dir_or_dirs):
     else:
         raw_list = []
 
-    blend_dir = bpy.path.abspath("//")
-    candidates = []
     for raw in raw_list:
         p = (
             raw
             if os.path.isabs(raw)
-            else os.path.abspath(os.path.join(blend_dir or ".", raw))
+            else os.path.abspath(os.path.join(blend_dir_abs or ".", raw))
         )
-        candidates.append(p)
-
-    probe_roots = []
-    if blend_dir and os.path.isdir(blend_dir):
-        probe_roots.append(blend_dir)
-    for p in list(candidates):
-        parent = os.path.dirname(os.path.abspath(p))
-        if parent and os.path.isdir(parent):
-            probe_roots.append(parent)
-
-    for root in probe_roots:
-        try:
-            for entry in sorted(os.listdir(root)):
-                low = entry.lower()
-                if low in _SKIP_TEX_DIRS:
-                    continue
-                full = os.path.join(root, entry)
-                if os.path.isdir(full) and (
-                    low in _EXTRA_TEX_NAMES or low.startswith(("tex", "texture"))
-                ):
-                    candidates.append(full)
-        except OSError:
-            pass
-
-    if blend_dir and os.path.isdir(blend_dir):
-        candidates.append(blend_dir)
+        _add_unique_dir(entries, seen, p, recursive=True)
 
     for img in bpy.data.images:
         fp = (img.filepath or "").replace("\\", "/")
         if not fp:
             continue
         abs_fp = bpy.path.abspath(fp)
+        if fp.startswith("//") and blend_dir_abs:
+            cand = os.path.abspath(os.path.join(blend_dir_abs, fp[2:]))
+            if os.path.exists(cand):
+                abs_fp = cand
         d = os.path.dirname(abs_fp)
-        if d and os.path.isdir(d) and os.path.basename(d).lower() not in _SKIP_TEX_DIRS:
-            candidates.append(d)
+        _add_unique_dir(entries, seen, d, recursive=True)
 
-    unique_dirs = []
-    seen = set()
-    for d in candidates:
-        abs_d = os.path.abspath(d)
-        norm = os.path.normcase(abs_d)
-        if norm not in seen and os.path.isdir(abs_d):
-            seen.add(norm)
-            unique_dirs.append(abs_d)
-    return unique_dirs
+    if blend_dir_abs:
+        _add_unique_dir(entries, seen, blend_dir_abs, recursive=True)
+
+        parent_dir = os.path.dirname(blend_dir_abs)
+        if (
+            parent_dir
+            and os.path.isdir(parent_dir)
+            and os.path.normcase(parent_dir) != os.path.normcase(blend_dir_abs)
+        ):
+            try:
+                for entry_name in sorted(os.listdir(parent_dir)):
+                    low = entry_name.lower()
+                    if low in _SKIP_TEX_DIRS:
+                        continue
+                    full = os.path.join(parent_dir, entry_name)
+                    if os.path.isdir(full) and any(
+                        kw in low for kw in _PARENT_TEX_KEYWORDS
+                    ):
+                        _add_unique_dir(entries, seen, full, recursive=True)
+            except OSError:
+                pass
+            _add_unique_dir(entries, seen, parent_dir, recursive=False)
+
+    return entries
 
 
-def build_texture_index(texture_dirs):
-    if isinstance(texture_dirs, str):
-        texture_dirs = [texture_dirs]
+def normalize_texture_dirs(texture_dir_or_dirs=None):
+    return [d for d, _ in discover_texture_scan_entries(texture_dir_or_dirs)]
 
-    blend_dir_norm = os.path.normcase(os.path.abspath(bpy.path.abspath("//") or ""))
+
+def get_baked_temp_dir(texture_dir_or_dirs=None):
+    blend_dir = bpy.path.abspath("//")
+    if blend_dir and os.path.isdir(blend_dir):
+        return os.path.join(os.path.abspath(blend_dir), "vrm_temp_baked")
+    dirs = normalize_texture_dirs(texture_dir_or_dirs)
+    if dirs:
+        return os.path.join(dirs[0], "vrm_temp_baked")
+    return os.path.join(tempfile.gettempdir(), "wwmmd2vrm_temp_baked")
+
+
+def build_texture_index(texture_dirs_or_entries):
+    if isinstance(texture_dirs_or_entries, str):
+        entries = [(texture_dirs_or_entries, True)]
+    elif texture_dirs_or_entries and isinstance(texture_dirs_or_entries[0], tuple):
+        entries = texture_dirs_or_entries
+    else:
+        entries = [(d, True) for d in (texture_dirs_or_entries or [])]
+
     by_filename = {}
     by_stem = {}
 
-    for base_dir in texture_dirs:
-        if not base_dir or not os.path.exists(base_dir):
+    for base_dir, recursive in entries:
+        if not base_dir or not os.path.isdir(base_dir):
             continue
-        is_root_blend = os.path.normcase(os.path.abspath(base_dir)) == blend_dir_norm
-        for root, dirs, files in os.walk(base_dir):
-            dirs[:] = [d for d in dirs if d.lower() not in _SKIP_TEX_DIRS]
-            for fname in files:
-                ext = os.path.splitext(fname)[1].lower()
-                if ext not in _SUPPORTED_EXTS:
-                    continue
-                full_p = os.path.join(root, fname)
-                by_filename.setdefault(fname.lower(), full_p)
-                stem = os.path.splitext(fname)[0].lower()
-                by_stem.setdefault(stem, full_p)
-            if is_root_blend:
-                break
+        if recursive:
+            for root, dirs, files in os.walk(base_dir):
+                dirs[:] = [
+                    d
+                    for d in sorted(dirs)
+                    if d.lower() not in _SKIP_TEX_DIRS and not d.startswith(".")
+                ]
+                for fname in sorted(files):
+                    ext = os.path.splitext(fname)[1].lower()
+                    if ext not in _SUPPORTED_EXTS:
+                        continue
+                    full_p = os.path.join(root, fname)
+                    by_filename.setdefault(fname.lower(), full_p)
+                    stem = os.path.splitext(fname)[0].lower()
+                    by_stem.setdefault(stem, full_p)
+        else:
+            try:
+                for fname in sorted(os.listdir(base_dir)):
+                    full_p = os.path.join(base_dir, fname)
+                    if not os.path.isfile(full_p):
+                        continue
+                    ext = os.path.splitext(fname)[1].lower()
+                    if ext not in _SUPPORTED_EXTS:
+                        continue
+                    by_filename.setdefault(fname.lower(), full_p)
+                    stem = os.path.splitext(fname)[0].lower()
+                    by_stem.setdefault(stem, full_p)
+            except OSError:
+                pass
 
     return by_filename, by_stem
 
@@ -189,60 +249,6 @@ def image_to_pil_rgba(img_obj, disk_path):
     return None
 
 
-def find_emissive_counterpart(disk_path, texture_dirs, tex_index=None):
-    if not disk_path or not texture_dirs:
-        return None
-    if isinstance(texture_dirs, str):
-        texture_dirs = [texture_dirs]
-
-    _, by_stem = tex_index or build_texture_index(texture_dirs)
-    stem = os.path.splitext(os.path.basename(disk_path))[0]
-
-    candidates_prefix = []
-    for suffix in (
-        "_D_noalpha2",
-        "_D_noalpha",
-        "_D1",
-        "_D2",
-        "_D",
-        "_DH",
-        "_Dif",
-        "_Diffuse",
-        "_Albedo",
-        "_BaseColor",
-    ):
-        if stem.lower().endswith(suffix.lower()):
-            base_prefix = stem[: -len(suffix)]
-            candidates_prefix.extend(
-                [
-                    f"{base_prefix}_E",
-                    f"{base_prefix}_Emissive",
-                    f"{base_prefix}_EMI",
-                    f"{base_prefix}_Glow",
-                    f"{base_prefix}_Illum",
-                ]
-            )
-            break
-
-    if not candidates_prefix:
-        candidates_prefix.extend(
-            [
-                f"{stem}_E",
-                f"{stem}_Emissive",
-                f"{stem}_EMI",
-                f"{stem}_Glow",
-                f"{stem}_发光",
-                f"{stem}_發光",
-            ]
-        )
-
-    for cand in candidates_prefix:
-        hit = by_stem.get(cand.lower())
-        if hit and os.path.exists(hit):
-            return hit
-    return None
-
-
 def is_plus_overlay_material(mat_name: str, img_name: str = "") -> bool:
     m = re.sub(r"\.\d{3}$", "", (mat_name or "").strip().lower())
     i = re.sub(r"\.\d{3}$", "", (img_name or "").strip().lower())
@@ -264,7 +270,6 @@ def is_sclera_material(mat_name: str, img_name: str = "") -> bool:
         for kw in ("眼白", "目白", "白目", "yanbai", "sclera", "eyewhite", "eye_white")
     ):
         return True
-    # 兼容鸣潮/MMD 常见的拼音简写 "bai" / "bai1" / "eyebai"（不误伤 Face 图集上的 "bai2"）
     if re.match(r"^(?:eye_?|mu_?|yan_?)?bai[01]?$", m):
         return True
     if re.match(r"^bai\d+$", m) and "eye" in i:
@@ -332,7 +337,14 @@ def sample_material_uv_pixels(mat_name, arr_rgba):
     a_vals = px[:, 3] / 255.0
     min_a = float(np.min(a_vals))
     mean_a = float(np.mean(a_vals))
-    semi_frac = float(np.mean((a_vals > 0.04) & (a_vals < 0.96)))
+
+    non_opaque = a_vals < 0.98
+    if np.any(non_opaque):
+        semi_frac = float(np.sum((a_vals > 0.04) & (a_vals < 0.96))) / max(
+            1, int(np.sum(non_opaque))
+        )
+    else:
+        semi_frac = 0.0
 
     vis = a_vals >= 0.04
     rgb_avg = (
@@ -430,18 +442,18 @@ def resize_if_needed(pil_img, max_size):
     return pil_img.resize((new_w, new_h), Image.Resampling.BICUBIC)
 
 
-def run(texture_dir, max_tex_size=1024):
-    tex_dirs = normalize_texture_dirs(texture_dir)
-    print(
-        f">>> [步骤 4] 按 MMD 节点接线 + 原生混合模式烘焙贴图（搜索 {len(tex_dirs)} 个目录 | 上限 {max_tex_size}px）..."
-    )
-    if not tex_dirs:
-        return
-
-    primary_dir = tex_dirs[0]
-    temp_dir = os.path.join(primary_dir, "vrm_temp_baked")
+def run(texture_dir=None, max_tex_size=1024):
+    scan_entries = discover_texture_scan_entries(texture_dir)
+    tex_dirs = [d for d, _ in scan_entries]
+    tex_index = build_texture_index(scan_entries)
+    temp_dir = get_baked_temp_dir(texture_dir)
     os.makedirs(temp_dir, exist_ok=True)
-    tex_index = build_texture_index(tex_dirs)
+
+    print(
+        f">>> [步骤 4] 自动扫描贴图并按 MMD 节点接线烘焙（扫描 {len(tex_dirs)} 个目录, 索引 {len(tex_index[0])} 张磁盘贴图 | 上限 {max_tex_size}px）..."
+    )
+    for d, rec in scan_entries:
+        print(f"   📁 [贴图扫描目录] {d} ({'递归' if rec else '仅当前层'})")
 
     raw_pil_cache = {}
     manifest = {}
@@ -542,7 +554,7 @@ def run(texture_dir, max_tex_size=1024):
 
         if is_sclera:
             uv_has_real_alpha = (
-                uv_mean_a < 0.95 or uv_semi_frac > 0.08
+                uv_mean_a < 0.95 or uv_semi_frac > 0.35
             ) and not is_explicit_noalpha
         else:
             uv_thresh = 0.98 if role == "eye" else 0.95
@@ -558,22 +570,17 @@ def run(texture_dir, max_tex_size=1024):
         if not has_alpha:
             alpha_mode = "OPAQUE"
         elif is_sclera:
-            alpha_mode = "MASK" if uv_semi_frac < 0.20 else "BLEND"
+            alpha_mode = "MASK" if uv_semi_frac < 0.35 else "BLEND"
         elif role == "lash_brow":
             alpha_mode = "MASK"
-        elif (
-            orig_blend in ("CLIP", "HASHED")
-            and uv_semi_frac < 0.35
-            and role not in ("fx_overlay", "eye")
-        ):
-            # 如 MI_Alpha1 (HASHED, uv_A=[0..0.90]) 必须走 MASK 硬裁剪，避免透明像素写入隐形 Z-buffer 墙
+        elif role in ("fx_overlay", "eye") or orig_blend == "BLEND":
+            alpha_mode = "BLEND"
+        elif orig_blend in ("CLIP", "HASHED") and uv_mean_a >= 0.55:
+            # Blender 原生为 HASHED/CLIP 且主体不透明（如 MI_Alpha1 uv_mean_a=0.90）：
+            # 必须走 MASK (alphaCutoff=0.5) 硬件逐像素 Z-Buffer，
+            # 否则强转 BLEND 会导致同材质前后飘带与裙摆三角序打架（物理在前的飘带被后方裙子盖住且发透）
             alpha_mode = "MASK"
-        elif (
-            role in ("fx_overlay", "eye")
-            or orig_blend == "BLEND"
-            or wiring["uses_transparent_bsdf"]
-            or uv_semi_frac > 0.35
-        ):
+        elif wiring["uses_transparent_bsdf"] or uv_semi_frac > 0.35:
             alpha_mode = "BLEND"
         else:
             alpha_mode = "MASK"
@@ -583,7 +590,8 @@ def run(texture_dir, max_tex_size=1024):
         )
 
         a_tag = alpha_img.name if alpha_img else "none"
-        job_key = f"{base_img.name}::{a_tag}::{alpha_mode}::{int(is_additive)}"
+        e_tag = emissive_src_img.name if emissive_src_img else "none"
+        job_key = f"{base_img.name}::{a_tag}::{e_tag}::{alpha_mode}::{int(is_additive)}"
 
         if job_key not in manifest:
             try:
@@ -639,6 +647,7 @@ def run(texture_dir, max_tex_size=1024):
                         optimize=True,
                     )
 
+                # 严格按 Blender 节点接线烘焙自发光，绝不盲扫磁盘 *_E 贴图
                 emi_fname = None
                 if emissive_src_img is not None:
                     edp = resolve_disk_path(
@@ -655,22 +664,6 @@ def run(texture_dir, max_tex_size=1024):
                             subsampling=0,
                             optimize=True,
                         )
-                else:
-                    emi_disk = find_emissive_counterpart(
-                        disk_path, tex_dirs, tex_index=tex_index
-                    )
-                    if emi_disk and os.path.exists(emi_disk):
-                        emi_img = resize_if_needed(
-                            Image.open(emi_disk).convert("RGB"), max_tex_size
-                        )
-                        emi_fname = f"{key_prefix}_emi.jpg"
-                        emi_img.save(
-                            os.path.join(temp_dir, emi_fname),
-                            format="JPEG",
-                            quality=88,
-                            subsampling=0,
-                            optimize=True,
-                        )
 
                 manifest[job_key] = {
                     "role": role,
@@ -681,8 +674,9 @@ def run(texture_dir, max_tex_size=1024):
                     "is_dead_spa_overlay": dead_spa,
                 }
                 size_kb = os.path.getsize(lit_path) // 1024
+                emi_note = f", emi={emi_fname}" if emi_fname else ""
                 print(
-                    f"   ✅ [贴图烘焙] {raw_base} -> {lit_fname} ({size_kb} KB, alpha={alpha_mode})"
+                    f"   ✅ [贴图烘焙] {raw_base} -> {lit_fname} ({size_kb} KB, alpha={alpha_mode}{emi_note})"
                 )
             except Exception as e:
                 print(f"   ⚠️ 贴图 [{job_key}] 烘焙失败: {e}")
@@ -699,4 +693,4 @@ def run(texture_dir, max_tex_size=1024):
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-    print("✅ [步骤 4] 按 MMD 真实节点与混合模式烘焙完成！")
+    print(f"✅ [步骤 4] 自动扫描并烘焙完成！缓存目录: {temp_dir}")

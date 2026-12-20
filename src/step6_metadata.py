@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import struct
 
 import bpy
@@ -18,7 +19,6 @@ TYPE_COUNT = {
 
 
 def postprocess_vrm_json_expressions_and_lookat(vrm_path):
-    """清理空 morphTargetBinds 的冗余空 preset 占位（或按需校验 lookAt 字段），保持二进制区零改动"""
     with open(vrm_path, "rb") as f:
         data = f.read()
 
@@ -49,7 +49,6 @@ def postprocess_vrm_json_expressions_and_lookat(vrm_path):
 
     modified = False
 
-    # 清除没有绑定任何 morph/material/texture 的空 preset
     exprs = vrm_ext.get("expressions", {})
     preset = exprs.get("preset")
     if isinstance(preset, dict):
@@ -65,7 +64,6 @@ def postprocess_vrm_json_expressions_and_lookat(vrm_path):
             del preset[k]
             modified = True
 
-    # 确保 VRMC_vrm.lookAt 完整存在
     look_at = vrm_ext.get("lookAt")
     if not isinstance(look_at, dict):
         has_look_expr = isinstance(preset, dict) and any(
@@ -111,7 +109,6 @@ def postprocess_vrm_json_expressions_and_lookat(vrm_path):
 
 
 def compact_vrm_morphs_sparse(vrm_path):
-    """可选：将稠密 Morph 转为 glTF 2.0 Sparse"""
     with open(vrm_path, "rb") as f:
         data = f.read()
 
@@ -335,12 +332,12 @@ def compact_vrm_morphs_sparse(vrm_path):
         f.write(struct.pack("<III", 0x46546C67, version, new_total))
         f.write(struct.pack("<II", len(new_json), 0x4E4F534A))
         f.write(new_json)
-        f.write(struct.pack("<II", len(out_bin), 0x004E4942))
-        f.write(out_bin)
+        if bin_bytes:
+            f.write(struct.pack("<II", len(out_bin), 0x004E4942))
+            f.write(out_bin)
 
 
 def _classify_gltf_spring_type(sname, root_bone_name):
-    """准确识别弹簧链所属分类：bust(胸) / skirt(裙) / hair_other(头发与其他)"""
     comb = f"{sname} {root_bone_name}".lower()
     if any(k in comb for k in ("bust", "boob", "oppai", "mune", "breast", "乳", "胸")):
         return "bust"
@@ -363,13 +360,12 @@ def _classify_gltf_spring_type(sname, root_bone_name):
             "マント",
             "披风",
         )
-    ):
+    ) or bool(re.search(r"(?:^|[_\-\s\.\d])(?:qun|piao|liusu)(?:$|[_\-\s\.\d])", comb)):
         return "skirt"
     return "hair_other"
 
 
 def inspect_exported_vrm(vrm_path):
-    """解剖并详细打印导出的 VRM 体积、形态键、视线以及【胸部】/【裙子】/【头发/其他】三大类真实参数。"""
     with open(vrm_path, "rb") as f:
         data = f.read()
     magic, version, total_len = struct.unpack_from("<III", data, 0)
@@ -437,6 +433,32 @@ def inspect_exported_vrm(vrm_path):
         f"形态键({morph_count}个)={morph_bytes / 1048576:.2f} MB | "
         f"贴图({len(img_details)}张)={img_bytes / 1048576:.2f} MB | "
         f"蒙皮关节={skins_joints} ({j_type_str})"
+    )
+
+    alpha_mats = []
+    emissive_mats = []
+    for m in gltf.get("materials", []):
+        mname = m.get("name", "?")
+        am = m.get("alphaMode", "OPAQUE")
+        mt = m.get("extensions", {}).get("VRMC_materials_mtoon", {})
+        bc = m.get("pbrMetallicRoughness", {}).get("baseColorFactor", [1, 1, 1, 1])
+        if am != "OPAQUE":
+            alpha_mats.append(
+                f"{mname}(mode={am}, ds={m.get('doubleSided', False)}, "
+                f"z={mt.get('transparentWithZWrite', False)}, rq={mt.get('renderQueueOffsetNumber', 0)}, "
+                f"a={round(bc[3], 2) if len(bc) > 3 else 1.0})"
+            )
+        ef = m.get("emissiveFactor", [0, 0, 0])
+        if m.get("emissiveTexture") is not None or any(x > 0.01 for x in ef):
+            emissive_mats.append(
+                f"{mname}(ef={[round(x, 2) for x in ef]}, hasTex={m.get('emissiveTexture') is not None})"
+            )
+
+    print(
+        f"   🧪 [VRM 真实导出透明材质({len(alpha_mats)}个)]: {', '.join(alpha_mats) or 'None'}"
+    )
+    print(
+        f"   💡 [VRM 真实导出自发光材质({len(emissive_mats)}个)]: {', '.join(emissive_mats) or 'None'}"
     )
 
     vrm_ext = gltf.get("extensions", {}).get("VRMC_vrm", {})

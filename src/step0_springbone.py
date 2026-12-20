@@ -22,36 +22,33 @@ _classify_spring_part = classify_spring_part
 
 
 def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
-    """仅剔除根节点已包含在其他链关节列表中的重复子链，保留同一父骨分出的并行兄弟分支（如 Bone_Piao061_M 下的 L/R/M 分支）。"""
+    """
+    仅剔除完全是另一条长链真子集的冗余片段，
+    绝对保留从同一个分叉根（如 Bone_Piao061_M）分出的所有左、右、中对称独立分支！
+    """
     bones = armature_obj.data.bones
     valid_entries = []
-    bone_sets = []
     for idx, cat, valid_bones in pre_chains:
-        if not valid_bones:
-            continue
-        r_name = valid_bones[0]
-        if r_name not in bones:
-            continue
-        valid_entries.append((idx, cat, valid_bones, r_name))
-        bone_sets.append(set(valid_bones))
+        if len(valid_bones) >= 2 and all(b in bones for b in valid_bones):
+            valid_entries.append((idx, cat, valid_bones, tuple(valid_bones)))
 
     keep = []
-    for i, (idx, cat, valid_bones, r_name) in enumerate(valid_entries):
-        duplicated = False
-        for j, other_set in enumerate(bone_sets):
-            if i == j or r_name not in other_set:
-                continue
-            other_root = valid_entries[j][3]
-            other_len = len(valid_entries[j][2])
-            if (
-                r_name != other_root
-                or other_len > len(valid_bones)
-                or (other_len == len(valid_bones) and j < i)
-            ):
-                duplicated = True
+    all_tuples = [e[3] for e in valid_entries]
+
+    for i, (idx, cat, valid_bones, b_tup) in enumerate(valid_entries):
+        is_strict_subset = False
+        for j, other_tup in enumerate(all_tuples):
+            if i != j and len(other_tup) > len(b_tup):
+                # 检查 b_tup 是否是 other_tup 的子切片
+                for start_k in range(len(other_tup) - len(b_tup) + 1):
+                    if other_tup[start_k : start_k + len(b_tup)] == b_tup:
+                        is_strict_subset = True
+                        break
+            if is_strict_subset:
                 break
-        if not duplicated:
+        if not is_strict_subset:
             keep.append((idx, cat, valid_bones))
+
     return keep
 
 
@@ -94,15 +91,14 @@ def build_vrm1_spring_bones(
             seen.add(bname)
             valid_bones.append(bname)
 
-        if not valid_bones:
+        if len(valid_bones) < 2:
             continue
         cat = sp_spec.get("part") or classify_spring_part(valid_bones[0])
         if any(is_bust_bone_name(b) for b in valid_bones):
             cat = "bust"
         pre_chains.append((idx, cat, valid_bones))
 
-    pre_chains = _deduplicate_chains_by_hierarchy(pre_chains, armature_obj)
-    valid_chains = [(idx, cat, vb) for idx, cat, vb in pre_chains if len(vb) >= 2]
+    valid_chains = _deduplicate_chains_by_hierarchy(pre_chains, armature_obj)
 
     created = 0
     for idx, cat, valid_bones in valid_chains:
@@ -117,7 +113,7 @@ def build_vrm1_spring_bones(
         solved_params = solved_res[0] if isinstance(solved_res, tuple) else solved_res
 
         sp = sb1.springs.add()
-        sp_name = f"Spring_{valid_bones[0]}_{idx}"
+        sp_name = f"Spring_{valid_bones[0]}_{valid_bones[-1]}_{idx}"
         if hasattr(sp, "vrm_name"):
             sp.vrm_name = sp_name
         elif hasattr(sp, "name"):
@@ -211,7 +207,7 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=True):
             j_list = [{"bone": b.name} for b in ch]
             springs.append(
                 {
-                    "name": f"Spring_{ch[0].name}_{idx}",
+                    "name": f"Spring_{ch[0].name}_{ch[-1].name}_{idx}",
                     "part": part,
                     "joints": j_list,
                 }
@@ -268,7 +264,7 @@ def snapshot_mmd_physics_to_armature(armature_obj=None, overwrite=True):
         total_joints += len(joint_specs)
         springs.append(
             {
-                "name": f"Spring_{ch[0].name}_{idx}",
+                "name": f"Spring_{ch[0].name}_{ch[-1].name}_{idx}",
                 "part": part,
                 "joints": joint_specs,
             }
@@ -321,7 +317,6 @@ def get_snapshot_spring_roots_and_colliders(armature_obj):
 
 
 def get_snapshot_priority_spring_roots(armature_obj):
-    """硬保护胸骨、裙摆链及 Piao 飘带/衣摆链根骨，防止被预算裁剪整条并入父骨。"""
     if not armature_obj or SNAPSHOT_PROP not in armature_obj:
         return set()
     try:
@@ -343,6 +338,7 @@ def get_snapshot_priority_spring_roots(armature_obj):
             k in r_low
             for k in (
                 "skirt",
+                "qun",
                 "dress",
                 "piao",
                 "飘",

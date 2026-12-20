@@ -147,6 +147,11 @@ _BUST_DECOR_EXCLUSIONS = (
     "control",
 )
 
+_PINYIN_SPRING_REGEX = re.compile(
+    r"(?:^|[_\-\s\.\d])(?:qun|piao|liusu|xiu|liuhai|toufa|fa)(?:$|[_\-\s\.\d])",
+    re.IGNORECASE,
+)
+
 
 def is_ancestor(bone, maybe_ancestor):
     cur = bone.parent
@@ -182,6 +187,29 @@ def is_bust_bone_name(bone_name: str) -> bool:
     return False
 
 
+def is_bust_bone_spatial(bone, bones_dict):
+    if is_bust_bone_name(bone.name):
+        return True
+    chest = next(
+        (
+            bones_dict[c]
+            for c in ("UpperChest", "Chest", "上半身2", "上半身")
+            if c in bones_dict
+        ),
+        None,
+    )
+    if not chest:
+        return False
+    if bone.parent and (bone.parent == chest or is_ancestor(bone, chest)):
+        dy = bone.head_local.y - chest.head_local.y
+        dz = abs(bone.head_local.z - chest.head_local.z)
+        if dy < -0.015 and dz < 0.18:
+            b_low = bone.name.lower()
+            if not any(ex in b_low for ex in _BUST_DECOR_EXCLUSIONS):
+                return True
+    return False
+
+
 def is_excluded_from_spring(bone_name: str) -> bool:
     low = bone_name.lower()
     if is_bust_bone_name(bone_name):
@@ -192,9 +220,7 @@ def is_excluded_from_spring(bone_name: str) -> bool:
             "skirt",
             "スカート",
             "裙",
-            "piao",
             "飘",
-            "liusu",
             "流苏",
             "tassel",
             "cape",
@@ -254,7 +280,7 @@ def is_excluded_from_spring(bone_name: str) -> bool:
             "tail",
             "wing",
         )
-    ):
+    ) or bool(_PINYIN_SPRING_REGEX.search(low)):
         return False
     if re.search(
         r"(?:^|[_\.\-\s])(thumb|index|middle|ring|little)(?:finger|[_\.\-\s\d]|$)", low
@@ -284,21 +310,22 @@ def classify_spring_part(name: str) -> str:
         )
     ):
         return "strap_accessory"
-    if any(k in low for k in ("袖", "sleeve", "sode", "cuff")):
+    if any(k in low for k in ("袖", "sleeve", "sode", "cuff")) or re.search(
+        r"(?:^|[_\-\s\.\d])xiu(?:$|[_\-\s\.\d])", low
+    ):
         return "sleeve"
     if any(
         k in low
         for k in (
             "前髪",
             "刘海",
-            "liuhai",
             "bangs",
             "ahoge",
             "アホ毛",
             "sideburn",
             "もみあげ",
         )
-    ):
+    ) or re.search(r"(?:^|[_\-\s\.\d])liuhai(?:$|[_\-\s\.\d])", low):
         return "bangs"
     if any(
         k in low
@@ -315,16 +342,14 @@ def classify_spring_part(name: str) -> str:
             "辮",
             "辫",
         )
-    ):
+    ) or re.search(r"(?:^|[_\-\s\.\d])(?:toufa|fa)(?:$|[_\-\s\.\d])", low):
         return "hair"
     if any(
         k in low
         for k in (
             "スカート",
             "skirt",
-            "piao",
             "飘",
-            "liusu",
             "流苏",
             "tassel",
             "マント",
@@ -349,7 +374,7 @@ def classify_spring_part(name: str) -> str:
             "腰布",
             "前垂",
         )
-    ):
+    ) or re.search(r"(?:^|[_\-\s\.\d])(?:qun|piao|liusu)(?:$|[_\-\s\.\d])", low):
         return "skirt"
     return "other"
 
@@ -387,12 +412,16 @@ def detect_model_forward_axis(bones):
 
 
 def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
-    if any(is_bust_bone_name(b.name) for b in chain_bones):
+    root_b = chain_bones[0]
+
+    if is_bust_bone_spatial(root_b, bones) or any(
+        is_bust_bone_name(b.name) for b in chain_bones
+    ):
         return "bust"
 
-    base = classify_spring_part(chain_bones[0].name)
-    if base in ("bust", "sleeve", "strap_accessory"):
-        return base
+    base_semantic = classify_spring_part(root_b.name)
+    if base_semantic in ("bust", "sleeve", "strap_accessory"):
+        return base_semantic
 
     names_low = " ".join(b.name.lower() for b in chain_bones)
     p_mid = sum((b.head_local for b in chain_bones), Vector((0.0, 0.0, 0.0))) / len(
@@ -405,25 +434,31 @@ def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
     hips_b = next(
         (bones[c] for c in ("Hips", "下半身", "腰", "Pelvis") if c in bones), None
     )
+    spine_b = next(
+        (bones[c] for c in ("Spine", "上半身", "Chest", "UpperChest") if c in bones),
+        None,
+    )
 
-    if base in ("hair", "bangs"):
-        if base == "bangs" or any(
-            k in names_low
-            for k in (
-                "front",
-                "mae",
-                "前_",
-                "_前",
-                "前髪",
-                "髪_前",
-                "刘海",
-                "liuhai",
-                "bang",
+    is_head_ancestor = False
+    cur = root_b.parent
+    while cur:
+        if cur == head_b or any(
+            k in cur.name.lower() for k in ("head", "neck", "頭", "头", "首")
+        ):
+            is_head_ancestor = True
+            break
+        cur = cur.parent
+
+    if is_head_ancestor or base_semantic in ("hair", "bangs"):
+        if (
+            base_semantic == "bangs"
+            or any(
+                k in names_low
+                for k in ("front", "mae", "前_", "_前", "前髪", "髪_前", "刘海", "bang")
             )
+            or re.search(r"(?:^|[_\-\s\.\d])liuhai(?:$|[_\-\s\.\d])", names_low)
         ):
             return "bangs"
-        if any(k in names_low for k in ("back", "ushiro", "後", "后")):
-            return "hair"
         if head_b:
             fwd_off = (p_mid.x - head_b.head_local.x) * fwd_dir.x + (
                 p_mid.y - head_b.head_local.y
@@ -432,8 +467,38 @@ def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
                 return "bangs"
         return "hair"
 
-    if base == "skirt":
-        if any(k in names_low for k in ("front", "mae", "前_", "_前", "前裙", "前垂")):
+    is_waist_ancestor = False
+    cur = root_b.parent
+    while cur:
+        c_low = cur.name.lower()
+        if cur in (hips_b, spine_b) or any(
+            k in c_low for k in ("hips", "pelvis", "spine", "腰", "下半身", "上半身")
+        ):
+            is_waist_ancestor = True
+            break
+        cur = cur.parent
+
+    is_skirt_candidate = base_semantic == "skirt" or (
+        is_waist_ancestor
+        and hips_b
+        and chain_bones[-1].head_local.z < hips_b.head_local.z + 0.15
+        and root_b.head_local.z >= chain_bones[-1].head_local.z - 0.05
+    )
+
+    if is_skirt_candidate:
+        if any(
+            k in names_low
+            for k in (
+                "front",
+                "mae",
+                "前_",
+                "_前",
+                "前裙",
+                "前垂",
+                "qun_0_0",
+                "qun_0_1",
+            )
+        ):
             return "front_skirt"
         if any(
             k in names_low
@@ -450,7 +515,7 @@ def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
                 return "side_skirt"
         return "skirt"
 
-    return base
+    return base_semantic
 
 
 def call_vrm_op(op_name, **kwargs):
@@ -766,66 +831,47 @@ def extract_mmd_joint_hints(rb_obj, joint_obj, part="other"):
 
 
 def collect_linear_chains(roots, physics_bones):
+    """
+    分叉树遍历（深度优先全路径收集）：
+    遇到分叉骨（如 Bone_Piao061_M 下同时有左枝和右枝），每一条路径都完整保留为独立弹簧链！
+    绝不断尾，也绝不把右边扔掉导致只有左边会飘！
+    """
     chains = []
 
-    def walk(b, current_chain):
-        is_b_bust = is_bust_bone_name(b.name)
-        all_phys_children = [ch for ch in b.children if ch.name in physics_bones]
+    def explore(bone, path):
+        current_path = path + [bone]
+        phys_children = [ch for ch in bone.children if ch.name in physics_bones]
 
-        # 胸骨只延续胸骨子骨，挂在胸上的非胸飘带/饰品独立拆链
-        if is_b_bust:
-            phys_children = [
-                ch for ch in all_phys_children if is_bust_bone_name(ch.name)
-            ]
-            detached_children = [
-                ch for ch in all_phys_children if not is_bust_bone_name(ch.name)
-            ]
-        else:
-            phys_children = all_phys_children
-            detached_children = []
-
-        # 胸部总父骨（下面分出 >=2 条胸骨子链）跳过自身，保证左右胸对称独立成链
-        bust_child_cnt = sum(
-            1 for ch in all_phys_children if is_bust_bone_name(ch.name)
-        )
-        if not current_chain and bust_child_cnt >= 2:
-            for ch in phys_children:
-                walk(ch, [])
-            for dch in detached_children:
-                walk(dch, [])
-            return
-
-        current_chain.append(b)
-        for dch in detached_children:
-            walk(dch, [])
-
-        if len(phys_children) == 1:
-            walk(phys_children[0], current_chain)
-        elif len(phys_children) > 1:
-            walk(phys_children[0], current_chain)
-            for extra_ch in phys_children[1:]:
-                walk(extra_ch, [])
-        else:
+        if not phys_children:
+            # 尝试接续 1 节无刚体的末端骨（如果有）
             tip_children = [
                 ch
-                for ch in b.children
+                for ch in bone.children
                 if ch.name not in physics_bones and not ch.children
             ]
-            if len(tip_children) == 1:
-                current_chain.append(tip_children[0])
-            elif len(tip_children) > 1:
-                # 末节分出多个末端骨（如 Bone_Piao073_L 下分 2 根）时全部保留，不静默丢弃
-                current_chain.append(tip_children[0])
-                for extra_tip in tip_children[1:]:
-                    chains.append([extra_tip])
-            elif len(b.children) == 1 and b.children[0].name not in physics_bones:
-                current_chain.append(b.children[0])
-            if len(current_chain) >= 1:
-                chains.append(current_chain)
+            if tip_children:
+                for tip in tip_children:
+                    chains.append(current_path + [tip])
+            else:
+                chains.append(current_path)
+            return
+
+        for ch in phys_children:
+            explore(ch, current_path)
 
     for r in roots:
-        walk(r, [])
-    return chains
+        explore(r, [])
+
+    # 规范化：去重完全相同的整链
+    unique_chains = []
+    seen = set()
+    for ch in chains:
+        key = tuple(b.name for b in ch)
+        if key not in seen:
+            seen.add(key)
+            unique_chains.append(ch)
+
+    return unique_chains
 
 
 def collect_extra_weighted_bust_chains(bones, weighted_bones, already_in_chains):
@@ -850,7 +896,7 @@ def collect_extra_weighted_bust_chains(bones, weighted_bones, already_in_chains)
             continue
         if weighted_bones.get(b.name, 0) <= 0:
             continue
-        if not is_bust_bone_name(b.name):
+        if not (is_bust_bone_spatial(b, bones) or is_bust_bone_name(b.name)):
             continue
         if any(is_ancestor(tip, b) or tip == b for tip in torso_and_limb_tips):
             continue
