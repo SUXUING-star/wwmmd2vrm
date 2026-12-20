@@ -90,7 +90,7 @@ def run(config):
     en = config["en_name"]
     tex = config["texture_dir"]
     max_tex_size = int(config.get("max_tex_size", 1024))
-    max_bones = int(config.get("max_bones", 240))
+    max_bones = int(config.get("max_bones", 280))
     ground_to_zero = bool(config.get("ground_to_zero", True))
     fix_high_heel_rig = bool(config.get("fix_high_heel_rig", False))
 

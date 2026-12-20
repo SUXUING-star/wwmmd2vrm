@@ -192,12 +192,24 @@ def is_excluded_from_spring(bone_name: str) -> bool:
             "skirt",
             "スカート",
             "裙",
+            "piao",
+            "飘",
+            "liusu",
+            "流苏",
+            "tassel",
             "cape",
             "マント",
             "披风",
             "cloth",
             "coat",
+            "cloak",
             "dress",
+            "gown",
+            "robe",
+            "hem",
+            "drape",
+            "veil",
+            "sash",
             "apron",
             "エプロン",
             "裾",
@@ -310,13 +322,25 @@ def classify_spring_part(name: str) -> str:
         for k in (
             "スカート",
             "skirt",
+            "piao",
+            "飘",
+            "liusu",
+            "流苏",
+            "tassel",
             "マント",
             "cape",
+            "cloak",
             "裾",
             "裙",
             "cloth",
             "dress",
+            "gown",
+            "robe",
             "coat",
+            "hem",
+            "drape",
+            "veil",
+            "sash",
             "apron",
             "エプロン",
             "frill",
@@ -789,6 +813,11 @@ def collect_linear_chains(roots, physics_bones):
             ]
             if len(tip_children) == 1:
                 current_chain.append(tip_children[0])
+            elif len(tip_children) > 1:
+                # 末节分出多个末端骨（如 Bone_Piao073_L 下分 2 根）时全部保留，不静默丢弃
+                current_chain.append(tip_children[0])
+                for extra_tip in tip_children[1:]:
+                    chains.append([extra_tip])
             elif len(b.children) == 1 and b.children[0].name not in physics_bones:
                 current_chain.append(b.children[0])
             if len(current_chain) >= 1:

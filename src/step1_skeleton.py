@@ -8,7 +8,6 @@ from step0_clean import is_mmd_physics_object
 from step0_springbone import (
     SNAPSHOT_PROP,
     build_vrm1_spring_bones,
-    get_snapshot_priority_spring_roots,
     snapshot_mmd_physics_to_armature,
 )
 from step1_bone_map import (
@@ -377,6 +376,11 @@ def run(
 
         ensure_bust_tip_bones(armature_obj, final_rename_map)
 
+        # 重命名/高跟修复完成后重采一次真实权重，按权重与空间拓扑而非骨名关键词保护物理链
+        live_weights = collect_weighted_bone_names(
+            armature_obj, bound_meshes=bound_meshes
+        )
+
         vrm_collider_bones = {
             "Root",
             "Pelvis",
@@ -398,13 +402,7 @@ def run(
             "HandL",
             "HandR",
         }
-        priority_spring_roots = {
-            final_rename_map.get(n, n)
-            for n in get_snapshot_priority_spring_roots(armature_obj)
-        }
-        protected_human_base = (
-            set(assigned.values()) | vrm_collider_bones | priority_spring_roots
-        )
+        protected_human_base = set(assigned.values()) | vrm_collider_bones
 
         budget_cnt, budget_map, surviving_spring_bones = (
             decimate_spring_chains_budgeted(
@@ -413,17 +411,23 @@ def run(
                 max_bones=max_bones,
                 bound_meshes=bound_meshes,
                 rename_map=final_rename_map,
+                weighted_bones=live_weights,
             )
         )
         for src_b, dst_b in budget_map.items():
             record_rename(src_b, dst_b)
 
+        # 合并后再刷新权重，剩下的超限只清 0 权重/辅助控制骨，再按最低权重叶子收敛
+        live_weights_after = collect_weighted_bone_names(
+            armature_obj, bound_meshes=bound_meshes
+        )
         protected_final = protected_human_base | surviving_spring_bones
         extra_cnt, extra_map = merge_excess_bones_to_limit(
             armature_obj,
             protected_final,
             max_bones=max_bones,
             bound_meshes=bound_meshes,
+            weighted_bones=live_weights_after,
         )
         for src_b, dst_b in extra_map.items():
             record_rename(src_b, dst_b)

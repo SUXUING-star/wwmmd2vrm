@@ -255,6 +255,23 @@ def is_plus_overlay_material(mat_name: str, img_name: str = "") -> bool:
     return False
 
 
+def is_sclera_material(mat_name: str, img_name: str = "") -> bool:
+    m = re.sub(r"\.\d{3}$", "", (mat_name or "").strip().lower())
+    i = (img_name or "").lower()
+    s = f"{m} {i}"
+    if any(
+        kw in s
+        for kw in ("眼白", "目白", "白目", "yanbai", "sclera", "eyewhite", "eye_white")
+    ):
+        return True
+    # 兼容鸣潮/MMD 常见的拼音简写 "bai" / "bai1" / "eyebai"（不误伤 Face 图集上的 "bai2"）
+    if re.match(r"^(?:eye_?|mu_?|yan_?)?bai[01]?$", m):
+        return True
+    if re.match(r"^bai\d+$", m) and "eye" in i:
+        return True
+    return False
+
+
 def get_alpha_policy(role: str, mat_name: str = "", img_name: str = "") -> str:
     if role == "fx_overlay":
         return "fx"
@@ -450,6 +467,7 @@ def run(texture_dir, max_tex_size=1024):
 
         role = classify_material_role(mat.name, base_img.name)
         is_plus = is_plus_overlay_material(mat.name, base_img.name)
+        is_sclera = is_sclera_material(mat.name, base_img.name)
 
         if base_img.name not in raw_pil_cache:
             dp = resolve_disk_path(base_img, tex_dirs, tex_index=tex_index)
@@ -501,17 +519,35 @@ def run(texture_dir, max_tex_size=1024):
 
         orig_blend = wiring["blend_method"] or ""
         orig_surf = wiring["surface_method"] or ""
-        blender_wants_alpha = (
+        is_explicit_alpha_wired = (
             alpha_img is not None
             or wiring["uses_transparent_bsdf"]
-            or orig_blend in ("BLEND", "CLIP", "HASHED")
-            or orig_surf == "BLENDED"
             or wiring["alpha"] < 0.99
-            or role in ("fx_overlay", "lash_brow", "cutout_cloth", "eye")
+            or is_plus
         )
+        if role in ("face", "skin", "mouth_inner") and not is_explicit_alpha_wired:
+            blender_wants_alpha = False
+        elif role in ("cloth", "metal") and not is_explicit_alpha_wired:
+            blender_wants_alpha = orig_blend in ("BLEND", "CLIP", "HASHED")
+        else:
+            blender_wants_alpha = (
+                is_explicit_alpha_wired
+                or orig_blend in ("BLEND", "CLIP", "HASHED")
+                or orig_surf == "BLENDED"
+                or (
+                    role in ("fx_overlay", "lash_brow", "cutout_cloth", "eye")
+                    and not is_sclera
+                )
+            )
 
-        uv_thresh = 0.98 if role == "eye" else 0.95
-        uv_has_real_alpha = (uv_min_a < uv_thresh) and not is_explicit_noalpha
+        if is_sclera:
+            uv_has_real_alpha = (
+                uv_mean_a < 0.95 or uv_semi_frac > 0.08
+            ) and not is_explicit_noalpha
+        else:
+            uv_thresh = 0.98 if role == "eye" else 0.95
+            uv_has_real_alpha = (uv_min_a < uv_thresh) and not is_explicit_noalpha
+
         if alpha_img is not None or role == "fx_overlay":
             has_alpha = (uv_min_a < 0.98) or (float(np.min(arr_work[:, :, 3])) < 245.0)
         elif blender_wants_alpha and uv_has_real_alpha:
@@ -521,20 +557,26 @@ def run(texture_dir, max_tex_size=1024):
 
         if not has_alpha:
             alpha_mode = "OPAQUE"
-        elif orig_blend == "CLIP" and uv_semi_frac < 0.15 and role != "eye":
+        elif is_sclera:
+            alpha_mode = "MASK" if uv_semi_frac < 0.20 else "BLEND"
+        elif role == "lash_brow":
+            alpha_mode = "MASK"
+        elif (
+            orig_blend in ("CLIP", "HASHED")
+            and uv_semi_frac < 0.35
+            and role not in ("fx_overlay", "eye")
+        ):
+            # 如 MI_Alpha1 (HASHED, uv_A=[0..0.90]) 必须走 MASK 硬裁剪，避免透明像素写入隐形 Z-buffer 墙
             alpha_mode = "MASK"
         elif (
             role in ("fx_overlay", "eye")
             or orig_blend == "BLEND"
-            or orig_surf == "BLENDED"
             or wiring["uses_transparent_bsdf"]
-            or uv_semi_frac > 0.08
+            or uv_semi_frac > 0.35
         ):
             alpha_mode = "BLEND"
-        elif role == "lash_brow":
-            alpha_mode = "MASK"
         else:
-            alpha_mode = "BLEND" if uv_semi_frac > 0.08 else "MASK"
+            alpha_mode = "MASK"
 
         dead_spa = is_dead_spa_black_overlay(
             arr_work, role, f"{mat.name} {base_img.name}", is_plus

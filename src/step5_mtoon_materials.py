@@ -12,6 +12,7 @@ from step0_mat_map import (
 )
 from step4_bake_texture import (
     is_plus_overlay_material,
+    is_sclera_material,
     normalize_texture_dirs,
 )
 
@@ -38,6 +39,10 @@ DOUBLE_SIDED_KEYWORDS = (
     "絲帶",
     "带",
     "帶",
+    "纽",
+    "紐",
+    "吊带",
+    "ストラップ",
     "sleeve",
     "袖",
     "frill",
@@ -56,12 +61,64 @@ DOUBLE_SIDED_KEYWORDS = (
     "褲",
     "cloth",
     "衣",
+    "饰",
+    "飾",
+    "链",
+    "鏈",
+    "穗",
+    "佩",
+    "挂",
+    "掛",
+    "羽",
+    "翼",
+    "hair",
+    "bangs",
+    "发",
+    "髮",
+    "髪",
+    "piao",
+    "飘",
+    "ornament",
+    "accessory",
+    "pendant",
+)
+
+ACCESSORY_OVERLAY_KEYWORDS = (
+    "饰",
+    "飾",
+    "带",
+    "帶",
+    "链",
+    "鏈",
+    "穗",
+    "佩",
+    "挂",
+    "掛",
+    "纽",
+    "紐",
+    "飘",
+    "ribbon",
+    "strap",
+    "piao",
+    "pendant",
+    "accessory",
+    "ornament",
+    "brooch",
+    "badge",
+    "necklace",
+    "earring",
+    "ring",
+    "charm",
+    "tassel",
+    "tie",
+    "bow",
 )
 
 
 def is_double_sided_material(
     mat_name: str, role: str, is_orig_double_sided: bool
 ) -> bool:
+    """强制对饰品、飘带、挂件、裙子、薄片布料、头发、睫毛等单层网格开启双面渲染"""
     if is_orig_double_sided:
         return True
     if role in ("lash_brow", "fx_overlay", "cutout_cloth", "hair"):
@@ -322,6 +379,11 @@ def run(texture_dir):
         info = manifest.get(f"mat::{mat.name}", {})
         is_dead_spa = bool(info.get("is_dead_spa_overlay", False))
         is_plus = is_plus_overlay_material(mat.name, orig_img_name)
+        is_sclera = is_sclera_material(mat.name, orig_img_name)
+        is_accessory = any(
+            kw in f"{mat.name} {orig_img_name}".lower()
+            for kw in ACCESSORY_OVERLAY_KEYWORDS
+        )
 
         is_blush = is_cosmetic_blush_overlay(mat.name, orig_img_name)
         is_mmd_hidden = (mat_alpha <= 0.001) and not is_blush and role != "fx_overlay"
@@ -382,6 +444,7 @@ def run(texture_dir):
             gltf.enabled = False
         gltf.enabled = True
 
+        # 强制对饰品/飘带/下摆/头发开启双面渲染，杜绝背面向摄影机时透视消失
         final_double_sided = is_double_sided_material(mat.name, role, is_double_sided)
         gltf.double_sided = final_double_sided
         if hasattr(mat, "use_backface_culling"):
@@ -426,12 +489,16 @@ def run(texture_dir):
 
         suggested_alpha = info.get("alpha_mode", "OPAQUE")
         uv_min_a = info.get("uv_min_a", 1.0)
+        uv_mean_a = info.get("uv_mean_a", 1.0)
+        uv_semi = info.get("uv_semi", 0.0)
         uv_has_alpha = bool(info.get("has_alpha", False)) and (uv_min_a < 0.98)
 
         # 隐藏层直接走 MASK (alpha=0 < 0.5 硬裁剪丢弃)，彻底杜绝 EEVEE 深度预通遮挡后方眼瞳/高光
         if hide_overlay:
             gltf.alpha_mode = "MASK"
             gltf.alpha_cutoff = 0.5
+        elif is_sclera and eff_alpha >= 0.99 and uv_mean_a >= 0.95 and uv_semi <= 0.08:
+            gltf.alpha_mode = "OPAQUE"
         elif (
             eff_alpha < 0.99
             or is_blush
@@ -439,40 +506,39 @@ def run(texture_dir):
             or (wiring["uses_transparent_bsdf"] and uv_has_alpha)
         ):
             gltf.alpha_mode = "BLEND"
+        elif (role in ("lash_brow", "cutout_cloth") or is_accessory) and (
+            suggested_alpha == "MASK" and uv_has_alpha
+        ):
+            gltf.alpha_mode = "MASK"
+            gltf.alpha_cutoff = 0.5
         elif suggested_alpha == "MASK" and uv_has_alpha:
             gltf.alpha_mode = "MASK"
             gltf.alpha_cutoff = 0.5
         else:
             gltf.alpha_mode = "OPAQUE"
 
-        if hasattr(mat, "surface_render_method"):
-            mat.surface_render_method = (
-                "BLENDED" if gltf.alpha_mode == "BLEND" else "DITHERED"
-            )
-        if gltf.alpha_mode == "BLEND":
-            if hasattr(mat, "use_transparency_overlap"):
-                mat.use_transparency_overlap = True
-            if hasattr(mat, "show_transparent_back"):
-                mat.show_transparent_back = True
-
+        # 极高透明度的叠加高光层（如 MI_Bangs1+ uv_A=0.01、MI_Hair1+ uv_A=0.00）严禁写深度，
+        # 否则 99% 全透明像素会变成隐形 Z-buffer 墙遮挡后方物体；实体/半实体的饰品飘带正常开 Z-Write 并用 q=3
         mtoon = gltf.extensions.vrmc_materials_mtoon
         is_shining_add = (
             sphere_type == "2" or wiring["uses_additive_shader"]
         ) and not hide_overlay
+        is_ultra_transparent_plus = is_plus and (uv_mean_a < 0.15)
 
         if gltf.alpha_mode == "BLEND":
             mtoon.transparent_with_z_write = (
                 not hide_overlay
-                and not is_shining_add
-                and role not in ("fx_overlay", "eye")
                 and not is_blush
-                and eff_alpha >= 0.95
-                and uv_min_a >= 0.95
+                and not is_ultra_transparent_plus
+                and role not in ("fx_overlay", "eye")
+                and eff_alpha > 0.05
             )
             eye_comb = f"{mat.name} {orig_img_name}".lower()
             if role == "fx_overlay" or is_blush:
-                mtoon.render_queue_offset_number = 4
+                mtoon.render_queue_offset_number = 5
             elif role == "eye" and any(k in eye_comb for k in ("目2", "eye2")):
+                mtoon.render_queue_offset_number = 3
+            elif is_accessory or role in ("cutout_cloth", "lash_brow"):
                 mtoon.render_queue_offset_number = 3
             elif role == "eye" and any(k in eye_comb for k in ("瞳", "iris", "hitomi")):
                 mtoon.render_queue_offset_number = 2
@@ -483,6 +549,16 @@ def run(texture_dir):
         else:
             mtoon.transparent_with_z_write = False
             mtoon.render_queue_offset_number = 0
+
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = (
+                "BLENDED" if gltf.alpha_mode == "BLEND" else "DITHERED"
+            )
+        if gltf.alpha_mode == "BLEND" and not mtoon.transparent_with_z_write:
+            if hasattr(mat, "use_transparency_overlap"):
+                mat.use_transparency_overlap = True
+            if hasattr(mat, "show_transparent_back"):
+                mat.show_transparent_back = True
 
         tint = get_shade_tint_tuple(shading_role)
         if hide_overlay:
@@ -496,7 +572,13 @@ def run(texture_dir):
             mtoon.shade_multiply_texture.index.source = None
             mtoon.shade_color_factor = (ur * tint[0], ug * tint[1], ub * tint[2])
 
-        if shading_role in ("face", "skin"):
+        if is_sclera and not hide_overlay:
+            # 眼白不吃侧面法线夹角与阴影突变，保持各个视角干净透亮
+            mtoon.shade_color_factor = (0.98, 0.98, 0.99)
+            mtoon.shading_shift_factor = 1.0
+            mtoon.shading_toony_factor = 0.90
+            mtoon.gi_equalization_factor = 1.0
+        elif shading_role in ("face", "skin"):
             mtoon.shading_shift_factor = 0.12
             mtoon.shading_toony_factor = 0.22
             mtoon.gi_equalization_factor = 0.90
@@ -537,14 +619,15 @@ def run(texture_dir):
         )
         print(
             f"   🎨 [MMD诊断] {mat.name}({role}) | img={orig_img_name or 'None'}, sph={sphere_type}({sph_img_name}), hide={hide_overlay}(a={mat_alpha:.2f}) | "
-            f"orig_b={orig_blend}, mmd_ds={is_double_sided}, amb=({ambient_rgb[0]:.2f},{ambient_rgb[1]:.2f},{ambient_rgb[2]:.2f}) | "
+            f"orig_b={orig_blend}, mmd_ds={is_double_sided}, acc={is_accessory}, sclera={is_sclera}, amb=({ambient_rgb[0]:.2f},{ambient_rgb[1]:.2f},{ambient_rgb[2]:.2f}) | "
             f"uv_RGB={info.get('uv_rgb')}, uv_A=[{info.get('uv_min_a', 1):.2f}..{info.get('uv_mean_a', 1):.2f}] | "
-            f"faces={st['faces']}, flips={st['flips']}, uvs={st['uvs']} -> {gltf.alpha_mode}(q={mtoon.render_queue_offset_number})"
+            f"faces={st['faces']}, flips={st['flips']}, uvs={st['uvs']} -> {gltf.alpha_mode}(z={mtoon.transparent_with_z_write}, q={mtoon.render_queue_offset_number})"
         )
-        if role in ("eye", "fx_overlay"):
+        if role in ("eye", "fx_overlay") or is_sclera:
             px_stat = inspect_img_alpha_stats(lit_img)
             print(
-                f"      👁️ [眼部深检] {mat.name} | orig_overlap={orig_overlap} | baked_px=({px_stat}) | "
+                f"      👁️ [眼部深检] {mat.name} | sh=({mtoon.shading_shift_factor:.2f},{mtoon.shading_toony_factor:.2f},{mtoon.gi_equalization_factor:.2f}) | "
+                f"orig_overlap={orig_overlap} | baked_px=({px_stat}) | "
                 f"y=[{st['min_y']:.5f}..{st['max_y']:.5f}] avg={st['avg_y']:.5f} | {orig_nodes_desc}"
             )
         converted += 1

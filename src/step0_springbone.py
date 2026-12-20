@@ -22,36 +22,37 @@ _classify_spring_part = classify_spring_part
 
 
 def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
+    """仅剔除根节点已包含在其他链关节列表中的重复子链，保留同一父骨分出的并行兄弟分支（如 Bone_Piao061_M 下的 L/R/M 分支）。"""
     bones = armature_obj.data.bones
-    chain_roots = []
+    valid_entries = []
+    bone_sets = []
     for idx, cat, valid_bones in pre_chains:
-        r_name = valid_bones[0]
-        if r_name in bones:
-            chain_roots.append((idx, cat, valid_bones, r_name, bones[r_name]))
-
-    descendant_roots = set()
-    for i, (_, _, _, r_a_name, b_a) in enumerate(chain_roots):
-        for j, (_, _, _, r_b_name, b_b) in enumerate(chain_roots):
-            if i != j and is_ancestor(b_a, b_b):
-                descendant_roots.add(r_a_name)
-                break
-
-    container_roots = set()
-    for i, (_, _, _, r_a_name, b_a) in enumerate(chain_roots):
-        if r_a_name in descendant_roots:
+        if not valid_bones:
             continue
-        branches = []
-        for j, (_, _, _, r_b_name, b_b) in enumerate(chain_roots):
-            if i != j and is_ancestor(b_b, b_a) and (r_b_name not in descendant_roots):
-                branches.append(r_b_name)
-        if len(branches) >= 2:
-            container_roots.add(r_a_name)
+        r_name = valid_bones[0]
+        if r_name not in bones:
+            continue
+        valid_entries.append((idx, cat, valid_bones, r_name))
+        bone_sets.append(set(valid_bones))
 
-    return [
-        (idx, cat, v_bones)
-        for idx, cat, v_bones, r_name, _ in chain_roots
-        if (r_name not in descendant_roots) and (r_name not in container_roots)
-    ]
+    keep = []
+    for i, (idx, cat, valid_bones, r_name) in enumerate(valid_entries):
+        duplicated = False
+        for j, other_set in enumerate(bone_sets):
+            if i == j or r_name not in other_set:
+                continue
+            other_root = valid_entries[j][3]
+            other_len = len(valid_entries[j][2])
+            if (
+                r_name != other_root
+                or other_len > len(valid_bones)
+                or (other_len == len(valid_bones) and j < i)
+            ):
+                duplicated = True
+                break
+        if not duplicated:
+            keep.append((idx, cat, valid_bones))
+    return keep
 
 
 def build_vrm1_spring_bones(
@@ -320,7 +321,7 @@ def get_snapshot_spring_roots_and_colliders(armature_obj):
 
 
 def get_snapshot_priority_spring_roots(armature_obj):
-    """仅硬保护胸骨与裙摆链根骨，允许袖边/发卡/耳饰等微链在超骨数预算时让位合并。"""
+    """硬保护胸骨、裙摆链及 Piao 飘带/衣摆链根骨，防止被预算裁剪整条并入父骨。"""
     if not armature_obj or SNAPSHOT_PROP not in armature_obj:
         return set()
     try:
@@ -337,9 +338,26 @@ def get_snapshot_priority_spring_roots(armature_obj):
         root_b = joints[0].get("bone")
         if not root_b:
             continue
+        r_low = root_b.lower()
         if part in ("bust", "front_skirt", "side_skirt", "skirt") or any(
-            k in root_b.lower()
-            for k in ("skirt", "dress", "bust", "boob", "oppai", "裙", "胸")
+            k in r_low
+            for k in (
+                "skirt",
+                "dress",
+                "piao",
+                "飘",
+                "gown",
+                "robe",
+                "cloak",
+                "apron",
+                "liusu",
+                "流苏",
+                "bust",
+                "boob",
+                "oppai",
+                "裙",
+                "胸",
+            )
         ):
             names.add(root_b)
     return names
