@@ -35,26 +35,22 @@ _SKIP_TEX_DIRS = {
     "__pycache__",
     ".git",
 }
-_PARENT_TEX_KEYWORDS = (
-    "tex",
-    "texture",
-    "img",
-    "image",
-    "map",
-    "贴图",
-    "貼圖",
-    "纹理",
-    "紋理",
-    "材质",
-    "材質",
-    "图片",
-    "圖片",
-)
 
 
 def _clean_path_basename(path_or_name: str) -> str:
     norm = (path_or_name or "").replace("\\", "/")
     return os.path.basename(norm)
+
+
+def _is_covered_by_recursive(path, entries):
+    norm_p = os.path.normcase(os.path.abspath(path))
+    for base_d, rec in entries:
+        if not rec:
+            continue
+        norm_b = os.path.normcase(os.path.abspath(base_d))
+        if norm_p == norm_b or norm_p.startswith(norm_b + os.sep):
+            return True
+    return False
 
 
 def _add_unique_dir(target_list, seen, path, recursive=True):
@@ -68,17 +64,28 @@ def _add_unique_dir(target_list, seen, path, recursive=True):
     norm = os.path.normcase(abs_d)
     if norm in seen:
         return
+    if _is_covered_by_recursive(abs_d, target_list):
+        return
     seen.add(norm)
     target_list.append((abs_d, recursive))
 
 
 def discover_texture_scan_entries(texture_dir_or_dirs=None):
+    """
+    只扫描当前模型作用域内的贴图，绝不向上爬到父级模型库目录：
+    1. 当前 .blend 同级目录及其下全部子目录（递归，跳过 vrm_temp_baked / spa / sph / toon / toons）
+    2. 可选外部显式传入的目录（未被 .blend 目录覆盖时才追加）
+    3. Blender 当前已导入图片（bpy.data.images）指向的外部目录（仅当前层，绝不递归上级目录）
+    """
     entries = []
     seen = set()
     blend_dir = bpy.path.abspath("//")
     blend_dir_abs = (
         os.path.abspath(blend_dir) if (blend_dir and os.path.isdir(blend_dir)) else ""
     )
+
+    if blend_dir_abs:
+        _add_unique_dir(entries, seen, blend_dir_abs, recursive=True)
 
     if isinstance(texture_dir_or_dirs, (list, tuple, set)):
         raw_list = [str(x).strip() for x in texture_dir_or_dirs if x and str(x).strip()]
@@ -105,30 +112,7 @@ def discover_texture_scan_entries(texture_dir_or_dirs=None):
             if os.path.exists(cand):
                 abs_fp = cand
         d = os.path.dirname(abs_fp)
-        _add_unique_dir(entries, seen, d, recursive=True)
-
-    if blend_dir_abs:
-        _add_unique_dir(entries, seen, blend_dir_abs, recursive=True)
-
-        parent_dir = os.path.dirname(blend_dir_abs)
-        if (
-            parent_dir
-            and os.path.isdir(parent_dir)
-            and os.path.normcase(parent_dir) != os.path.normcase(blend_dir_abs)
-        ):
-            try:
-                for entry_name in sorted(os.listdir(parent_dir)):
-                    low = entry_name.lower()
-                    if low in _SKIP_TEX_DIRS:
-                        continue
-                    full = os.path.join(parent_dir, entry_name)
-                    if os.path.isdir(full) and any(
-                        kw in low for kw in _PARENT_TEX_KEYWORDS
-                    ):
-                        _add_unique_dir(entries, seen, full, recursive=True)
-            except OSError:
-                pass
-            _add_unique_dir(entries, seen, parent_dir, recursive=False)
+        _add_unique_dir(entries, seen, d, recursive=False)
 
     return entries
 
@@ -475,6 +459,7 @@ def run(texture_dir=None, max_tex_size=1024):
                 base_img = wiring["sphere_img"]
 
         if not base_img:
+            print(f"   ⚠️ [跳过贴图] 材质 [{mat.name}] 未检测到有效的 Base 贴图接线")
             continue
 
         role = classify_material_role(mat.name, base_img.name)
@@ -492,6 +477,9 @@ def run(texture_dir=None, max_tex_size=1024):
             raw_pil_cache[base_img.name] = (pil_b, dp)
         pil_base, disk_path = raw_pil_cache[base_img.name]
         if pil_base is None:
+            print(
+                f"   ⚠️ [跳过贴图] 材质 [{mat.name}] 贴图 [{base_img.name}] 找不到磁盘文件且无内存像素"
+            )
             continue
 
         arr_raw = np.array(pil_base, dtype=np.float32)
@@ -537,8 +525,10 @@ def run(texture_dir=None, max_tex_size=1024):
             or wiring["alpha"] < 0.99
             or is_plus
         )
+        # 尊重原材质显式 blend_method == "BLEND"（如绝区零 叶瞬光 肌/肌2 的真实 alpha=0 镂空），
+        # 仅忽略 Blender 4.2+/5.0 默认挂在 face/skin/mouth_inner 上的 surface_render_method=BLENDED 误判
         if role in ("face", "skin", "mouth_inner") and not is_explicit_alpha_wired:
-            blender_wants_alpha = False
+            blender_wants_alpha = orig_blend == "BLEND"
         elif role in ("cloth", "metal") and not is_explicit_alpha_wired:
             blender_wants_alpha = orig_blend in ("BLEND", "CLIP", "HASHED")
         else:
@@ -573,12 +563,24 @@ def run(texture_dir=None, max_tex_size=1024):
             alpha_mode = "MASK" if uv_semi_frac < 0.35 else "BLEND"
         elif role == "lash_brow":
             alpha_mode = "MASK"
-        elif role in ("fx_overlay", "eye") or orig_blend == "BLEND":
+        elif role in ("fx_overlay", "eye"):
             alpha_mode = "BLEND"
-        elif orig_blend in ("CLIP", "HASHED") and uv_mean_a >= 0.55:
-            # Blender 原生为 HASHED/CLIP 且主体不透明（如 MI_Alpha1 uv_mean_a=0.90）：
-            # 必须走 MASK (alphaCutoff=0.5) 硬件逐像素 Z-Buffer，
-            # 否则强转 BLEND 会导致同材质前后飘带与裙摆三角序打架（物理在前的飘带被后方裙子盖住且发透）
+        elif (
+            orig_blend == "BLEND"
+            and not is_plus
+            and uv_semi_frac <= 0.10
+            and uv_min_a <= 0.15
+        ):
+            # 几乎全是 0/1 二值镂空的皮肤/布料层（如 肌 semi=0.06, 肌2 semi=0.00）走 MASK，
+            # 避免 alpha=0 像素变黑或写隐形深度墙
+            alpha_mode = "MASK"
+        elif orig_blend == "BLEND":
+            alpha_mode = "BLEND"
+        elif (
+            orig_blend in ("CLIP", "HASHED") and uv_mean_a >= 0.55 and uv_min_a <= 0.15
+        ):
+            # 有真实 alpha=0 镂空且主体不透明的 HASHED/CLIP 材质（如 MI_Alpha1 [0.00..0.90]）走 MASK
+            # 无空洞的连续半透明白饰/纱（如 饰 [0.39..0.91]）落到下面走 BLEND
             alpha_mode = "MASK"
         elif wiring["uses_transparent_bsdf"] or uv_semi_frac > 0.35:
             alpha_mode = "BLEND"
