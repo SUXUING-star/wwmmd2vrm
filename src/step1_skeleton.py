@@ -14,6 +14,7 @@ from step1_bone_map import (
     BASE_BONE_RENAME_MAP,
     FLATTEN_CONTROL_BONES,
     GARBAGE_BONE_KEYWORDS,
+    canonicalize_mmd_lr_name,
     is_physics_or_spring_bone,
     translate_non_ascii_bone_name,
 )
@@ -36,10 +37,29 @@ from utils.skeleton_utils import (
 from utils.spring_utils import reset_rest_pose_and_ground
 
 
+def _pick_bone_by_cands(bones_dict, cands):
+    for c in cands:
+        if c in bones_dict:
+            return bones_dict[c]
+    return None
+
+
+def _pick_weighted_variant(eb, weighted_bones, cands_d, cands_base):
+    """兼容 左足D / 足D.L / 左足 / 足.L 等多种命名并按权重优先挑选变形骨。"""
+    b_d = _pick_bone_by_cands(eb, cands_d)
+    b_base = _pick_bone_by_cands(eb, cands_base)
+    if b_d and (
+        not b_base
+        or weighted_bones.get(b_d.name, 0) >= weighted_bones.get(b_base.name, 0)
+    ):
+        return b_d, True
+    return b_base, False
+
+
 def run(
     jp_model_name,
     en_model_name,
-    max_bones=240,
+    max_bones=280,
     ground_to_zero=True,
     fix_high_heel_rig=True,
 ):
@@ -48,7 +68,7 @@ def run(
     armature_obj = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
     if armature_obj:
         # 强制重置 Rest Pose 坐标系并下沉接地，解决原作者浮空在半空中的问题
-        reset_rest_pose_and_ground(armature_obj)
+        reset_rest_pose_and_ground(armature_obj, ground_to_zero=ground_to_zero)
 
         # 第一道闸门：彻底粉碎历史残存快照
         if SNAPSHOT_PROP in armature_obj:
@@ -111,24 +131,24 @@ def run(
         bpy.ops.object.mode_set(mode="EDIT")
         eb = armature_obj.data.edit_bones
 
-        use_leg_l_d = "左足D" in eb and weighted_bones.get(
-            "左足D", 0
-        ) >= weighted_bones.get("左足", 0)
-        use_leg_r_d = "右足D" in eb and weighted_bones.get(
-            "右足D", 0
-        ) >= weighted_bones.get("右足", 0)
-        use_arm_l_d = "左腕D" in eb and weighted_bones.get(
-            "左腕D", 0
-        ) >= weighted_bones.get("左腕", 0)
-        use_arm_r_d = "右腕D" in eb and weighted_bones.get(
-            "右腕D", 0
-        ) >= weighted_bones.get("右腕", 0)
-        use_eye_l_d = "左目D" in eb and weighted_bones.get(
-            "左目D", 0
-        ) >= weighted_bones.get("左目", 0)
-        use_eye_r_d = "右目D" in eb and weighted_bones.get(
-            "右目D", 0
-        ) >= weighted_bones.get("右目", 0)
+        leg_l_b, use_leg_l_d = _pick_weighted_variant(
+            eb, weighted_bones, ("左足D", "足D.L"), ("左足", "足.L")
+        )
+        leg_r_b, use_leg_r_d = _pick_weighted_variant(
+            eb, weighted_bones, ("右足D", "足D.R"), ("右足", "足.R")
+        )
+        arm_l_b_d, use_arm_l_d = _pick_weighted_variant(
+            eb, weighted_bones, ("左腕D", "腕D.L"), ("左腕", "腕.L")
+        )
+        arm_r_b_d, use_arm_r_d = _pick_weighted_variant(
+            eb, weighted_bones, ("右腕D", "腕D.R"), ("右腕", "腕.R")
+        )
+        eye_l_b, use_eye_l_d = _pick_weighted_variant(
+            eb, weighted_bones, ("左目D", "目D.L"), ("左目", "目.L")
+        )
+        eye_r_b, use_eye_r_d = _pick_weighted_variant(
+            eb, weighted_bones, ("右目D", "目D.R"), ("右目", "目.R")
+        )
 
         to_remove = {
             b.name
@@ -143,7 +163,7 @@ def run(
         if use_leg_l_d:
             to_remove.update(
                 d
-                for d in ("左足", "左ひざ", "左足首")
+                for d in ("左足", "左ひざ", "左足首", "足.L", "ひざ.L", "足首.L")
                 if d in eb
                 and d not in weighted_bones
                 and d not in existing_spring_bones
@@ -151,7 +171,7 @@ def run(
         if use_leg_r_d:
             to_remove.update(
                 d
-                for d in ("右足", "右ひざ", "右足首")
+                for d in ("右足", "右ひざ", "右足首", "足.R", "ひざ.R", "足首.R")
                 if d in eb
                 and d not in weighted_bones
                 and d not in existing_spring_bones
@@ -180,17 +200,35 @@ def run(
         )
         neck_b = find_first_bone(eb, ("Neck", "首", "脖子", "neck_01", "Bip001 Neck"))
         head_b = find_first_bone(eb, ("Head", "頭", "头", "head", "Bip001 Head"))
-        arm_l_b = find_first_bone(
+        arm_l_b = arm_l_b_d or find_first_bone(
             eb,
-            ("左腕D",)
-            if use_arm_l_d
-            else ("UpperArmL", "Arm_L", "左腕", "upperarm_l", "Bip001 L UpperArm"),
+            (
+                "UpperArmL",
+                "UpperArm.L",
+                "UpperArm_L",
+                "Arm.L",
+                "Arm_L",
+                "upper_arm.L",
+                "upperarm_l",
+                "leftUpperArm",
+                "leftArm",
+                "Bip001 L UpperArm",
+            ),
         )
-        arm_r_b = find_first_bone(
+        arm_r_b = arm_r_b_d or find_first_bone(
             eb,
-            ("右腕D",)
-            if use_arm_r_d
-            else ("UpperArmR", "Arm_R", "右腕", "upperarm_r", "Bip001 R UpperArm"),
+            (
+                "UpperArmR",
+                "UpperArm.R",
+                "UpperArm_R",
+                "Arm.R",
+                "Arm_R",
+                "upper_arm.R",
+                "upperarm_r",
+                "rightUpperArm",
+                "rightArm",
+                "Bip001 R UpperArm",
+            ),
         )
 
         if hips_b and root_b and hips_b != root_b:
@@ -199,54 +237,108 @@ def run(
             spine_b.parent = hips_b
 
         rename_map = dict(BASE_BONE_RENAME_MAP)
-        if use_eye_l_d:
-            rename_map.pop("左目", None)
-            rename_map["左目D"] = "LeftEye"
-        else:
-            rename_map.pop("左目D", None)
-        if use_eye_r_d:
-            rename_map.pop("右目", None)
-            rename_map["右目D"] = "RightEye"
-        else:
-            rename_map.pop("右目D", None)
+        for b in eb:
+            if b.name in rename_map:
+                continue
+            canon = canonicalize_mmd_lr_name(b.name)
+            if canon != b.name and canon in BASE_BONE_RENAME_MAP:
+                rename_map[b.name] = BASE_BONE_RENAME_MAP[canon]
+            elif b.name == "肩.L":
+                rename_map[b.name] = "ShoulderL"
+            elif b.name == "肩.R":
+                rename_map[b.name] = "ShoulderR"
+
+        # 严格互斥：选定了 D 骨就清除同部位非 D 骨的映射，防止两根骨抢同一个标准名
+        def _apply_variant(use_d, keys_d, keys_base, target_name):
+            if use_d:
+                for k in keys_base:
+                    rename_map.pop(k, None)
+                for k in keys_d:
+                    if k in eb:
+                        rename_map[k] = target_name
+            else:
+                for k in keys_d:
+                    rename_map.pop(k, None)
+                for k in keys_base:
+                    if k in eb:
+                        rename_map[k] = target_name
+
+        _apply_variant(use_eye_l_d, ("左目D", "目D.L"), ("左目", "目.L"), "LeftEye")
+        _apply_variant(use_eye_r_d, ("右目D", "目D.R"), ("右目", "目.R"), "RightEye")
 
         if hips_b:
             rename_map[hips_b.name] = "Hips"
         rename_map.update(
             resolve_torso_chain(eb, hips_b, neck_b or head_b, arm_l_b, arm_r_b)
         )
-        rename_map.update(
-            {"左腕D": "UpperArmL", "左ひじD": "LowerArmL", "左手首D": "HandL"}
-            if use_arm_l_d
-            else {"左腕": "UpperArmL", "左ひじ": "LowerArmL", "左手首": "HandL"}
+
+        _apply_variant(use_arm_l_d, ("左腕D", "腕D.L"), ("左腕", "腕.L"), "UpperArmL")
+        _apply_variant(
+            use_arm_l_d, ("左ひじD", "ひじD.L"), ("左ひじ", "ひじ.L"), "LowerArmL"
         )
-        rename_map.update(
-            {"右腕D": "UpperArmR", "右ひじD": "LowerArmR", "右手首D": "HandR"}
-            if use_arm_r_d
-            else {"右腕": "UpperArmR", "右ひじ": "LowerArmR", "右手首": "HandR"}
+        _apply_variant(
+            use_arm_l_d, ("左手首D", "手首D.L"), ("左手首", "手首.L"), "HandL"
         )
-        rename_map.update(
-            {"左足D": "UpperLegL", "左ひざD": "LowerLegL", "左足首D": "FootL"}
-            if use_leg_l_d
-            else {"左足": "UpperLegL", "左ひざ": "LowerLegL", "左足首": "FootL"}
+
+        _apply_variant(use_arm_r_d, ("右腕D", "腕D.R"), ("右腕", "腕.R"), "UpperArmR")
+        _apply_variant(
+            use_arm_r_d, ("右ひじD", "ひじD.R"), ("右ひじ", "ひじ.R"), "LowerArmR"
         )
-        rename_map.update(
-            {"右足D": "UpperLegR", "右ひざD": "LowerLegR", "右足首D": "FootR"}
-            if use_leg_r_d
-            else {"右足": "UpperLegR", "右ひざ": "LowerLegR", "右足首": "FootR"}
+        _apply_variant(
+            use_arm_r_d, ("右手首D", "手首D.R"), ("右手首", "手首.R"), "HandR"
+        )
+
+        _apply_variant(use_leg_l_d, ("左足D", "足D.L"), ("左足", "足.L"), "UpperLegL")
+        _apply_variant(
+            use_leg_l_d, ("左ひざD", "ひざD.L"), ("左ひざ", "ひざ.L"), "LowerLegL"
+        )
+        _apply_variant(
+            use_leg_l_d, ("左足首D", "足首D.L"), ("左足首", "足首.L"), "FootL"
+        )
+
+        _apply_variant(use_leg_r_d, ("右足D", "足D.R"), ("右足", "足.R"), "UpperLegR")
+        _apply_variant(
+            use_leg_r_d, ("右ひざD", "ひざD.R"), ("右ひざ", "ひざ.R"), "LowerLegR"
+        )
+        _apply_variant(
+            use_leg_r_d, ("右足首D", "足首D.R"), ("右足首", "足首.R"), "FootR"
         )
 
         foot_l_b = find_first_bone(
-            eb, ("FootL", "左足首D" if use_leg_l_d else "左足首")
+            eb,
+            ("FootL", "左足首D", "足首D.L", "左足首", "足首.L", "Foot.L", "foot.L"),
         )
         foot_r_b = find_first_bone(
-            eb, ("FootR", "右足首D" if use_leg_r_d else "右足首")
+            eb,
+            ("FootR", "右足首D", "足首D.R", "右足首", "足首.R", "Foot.R", "foot.R"),
         )
-        for cand in ("左足先EX", "左つま先D", "左足先D", "左つま先", "左足先"):
+        for cand in (
+            "左足先EX",
+            "足先EX.L",
+            "左つま先D",
+            "つま先D.L",
+            "左足先D",
+            "足先D.L",
+            "左つま先",
+            "つま先.L",
+            "左足先",
+            "足先.L",
+        ):
             if cand in eb and (not foot_l_b or is_ancestor(eb[cand], foot_l_b)):
                 rename_map[cand] = "ToesL"
                 break
-        for cand in ("右足先EX", "右つま先D", "右足先D", "右つま先", "右足先"):
+        for cand in (
+            "右足先EX",
+            "足先EX.R",
+            "右つま先D",
+            "つま先D.R",
+            "右足先D",
+            "足先D.R",
+            "右つま先",
+            "つま先.R",
+            "右足先",
+            "足先.R",
+        ):
             if cand in eb and (not foot_r_b or is_ancestor(eb[cand], foot_r_b)):
                 rename_map[cand] = "ToesR"
                 break
@@ -376,7 +468,6 @@ def run(
 
         ensure_bust_tip_bones(armature_obj, final_rename_map)
 
-        # 重命名/高跟修复完成后重采一次真实权重，按权重与空间拓扑而非骨名关键词保护物理链
         live_weights = collect_weighted_bone_names(
             armature_obj, bound_meshes=bound_meshes
         )
@@ -417,7 +508,6 @@ def run(
         for src_b, dst_b in budget_map.items():
             record_rename(src_b, dst_b)
 
-        # 合并后再刷新权重，剩下的超限只清 0 权重/辅助控制骨，再按最低权重叶子收敛
         live_weights_after = collect_weighted_bone_names(
             armature_obj, bound_meshes=bound_meshes
         )
@@ -445,12 +535,10 @@ def run(
             except Exception:
                 snap_data = {}
 
-        # 直接由构建器完成归一化物理装配，覆盖写入
         build_vrm1_spring_bones(
             armature_obj, snap_data, rename_map=final_rename_map, overwrite=True
         )
 
-        # 第二道闸门：装配完成后立刻销毁快照，严禁残留
         try:
             del armature_obj[SNAPSHOT_PROP]
         except Exception:
@@ -461,6 +549,33 @@ def run(
             1 for b in armature_obj.data.bones if is_physics_or_spring_bone(b.name)
         )
         final_w = collect_weighted_bone_names(armature_obj, bound_meshes=bound_meshes)
+        required_keys = (
+            "hips",
+            "spine",
+            "head",
+            "leftUpperArm",
+            "leftLowerArm",
+            "leftHand",
+            "rightUpperArm",
+            "rightLowerArm",
+            "rightHand",
+            "leftUpperLeg",
+            "leftLowerLeg",
+            "leftFoot",
+            "rightUpperLeg",
+            "rightLowerLeg",
+            "rightFoot",
+        )
+        missing_req = [k for k in required_keys if k not in assigned]
+        if missing_req:
+            print(f"   ❌ [Humanoid 缺失必填骨] {missing_req}")
+            for pname in ("Hips", "Spine", "Chest", "UpperChest", "Head"):
+                pb = armature_obj.data.bones.get(pname)
+                if pb:
+                    print(
+                        f"      - {pname} children: {[c.name for c in pb.children][:15]}"
+                    )
+
         core_check = {
             k: f"{assigned.get(k)}({final_w.get(assigned.get(k), 0)}v)"
             for k in (

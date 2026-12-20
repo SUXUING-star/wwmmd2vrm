@@ -803,22 +803,106 @@ def ground_model_to_z0(armature_obj, bound_meshes=None):
     if not bound_meshes:
         return 0.0
 
-    min_z = float("inf")
+    bones = armature_obj.data.bones
+    foot_bone_names = (
+        "FootL",
+        "FootR",
+        "ToesL",
+        "ToesR",
+        "左足首D",
+        "右足首D",
+        "足首D.L",
+        "足首D.R",
+        "左足首",
+        "右足首",
+        "足首.L",
+        "足首.R",
+        "Foot.L",
+        "Foot.R",
+        "foot.L",
+        "foot.R",
+        "foot_l",
+        "foot_r",
+        "Bip001 L Foot",
+        "Bip001 R Foot",
+    )
+    existing_foot_bones = [bones[n] for n in foot_bone_names if n in bones]
+    existing_foot_names = {b.name for b in existing_foot_bones}
+    foot_heads_w = [
+        armature_obj.matrix_world @ b.head_local for b in existing_foot_bones
+    ]
+
+    # 优先 1：严格按脚骨/脚趾真实蒙皮权重（weight > 0.25）且在脚骨附近范围内取最低 Z，彻底无视拖地衣服/披风
+    weighted_foot_zs = []
+    near_foot_zs = []
+
     for o in bound_meshes:
         n = len(o.data.vertices)
         if n == 0:
             continue
+        m_low = o.name.lower()
+        if any(k in m_low for k in ("shadow", "影", "dummy", "ground", "floor")):
+            continue
+
         co = np.empty(n * 3, dtype=np.float32)
         o.data.vertices.foreach_get("co", co)
         pts = co.reshape(-1, 3)
         mat = np.array(o.matrix_world, dtype=np.float32)
-        z_vals = pts @ mat[2, :3] + mat[2, 3]
-        m = float(np.min(z_vals))
-        if m < min_z:
-            min_z = m
+        pts_w = pts @ mat[:3, :3].T + mat[:3, 3]
 
-    if min_z == float("inf"):
+        if existing_foot_names and o.vertex_groups:
+            vg_idxs = {
+                vg.index for vg in o.vertex_groups if vg.name in existing_foot_names
+            }
+            if vg_idxs:
+                w_idxs = [
+                    v.index
+                    for v in o.data.vertices
+                    if any(g.group in vg_idxs and g.weight > 0.25 for g in v.groups)
+                ]
+                if w_idxs:
+                    f_pts = pts_w[np.array(w_idxs, dtype=np.int32)]
+                    # 再叠加脚骨周边安全框，防止误刷到裙摆/飘带的杂权重把模型顶飞
+                    if foot_heads_w:
+                        keep = np.zeros(len(f_pts), dtype=bool)
+                        for fh in foot_heads_w:
+                            dx = f_pts[:, 0] - fh.x
+                            dy = f_pts[:, 1] - fh.y
+                            dz_f = f_pts[:, 2] - fh.z
+                            keep |= (
+                                (dx * dx + dy * dy <= 0.25 * 0.25)
+                                & (dz_f >= -0.25)
+                                & (dz_f <= 0.08)
+                            )
+                        if np.any(keep):
+                            weighted_foot_zs.append(float(np.min(f_pts[keep, 2])))
+                    else:
+                        weighted_foot_zs.append(float(np.min(f_pts[:, 2])))
+
+        if foot_heads_w:
+            near_mask = np.zeros(n, dtype=bool)
+            for fh in foot_heads_w:
+                dx = pts_w[:, 0] - fh.x
+                dy = pts_w[:, 1] - fh.y
+                dz_f = pts_w[:, 2] - fh.z
+                near_mask |= (
+                    (dx * dx + dy * dy <= 0.16 * 0.16)
+                    & (dz_f >= -0.22)
+                    & (dz_f <= 0.05)
+                )
+            if np.any(near_mask):
+                near_foot_zs.append(float(np.min(pts_w[near_mask, 2])))
+
+    if weighted_foot_zs:
+        min_z = min(weighted_foot_zs)
+    elif near_foot_zs:
+        min_z = min(near_foot_zs)
+    elif foot_heads_w:
+        # 若脚骨附近无可用顶点，直接用脚骨自身最低 Z，绝不退回全网格衣摆 min(z)
+        min_z = min(fh.z for fh in foot_heads_w)
+    else:
         return 0.0
+
     dz = -min_z
     if abs(dz) < 0.001:
         return 0.0

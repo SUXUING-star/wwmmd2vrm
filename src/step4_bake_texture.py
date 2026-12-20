@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import time
 
 import bpy
 import numpy as np
@@ -225,8 +226,9 @@ def image_to_pil_rgba(img_obj, disk_path):
         return Image.open(disk_path).convert("RGBA")
     if img_obj and img_obj.has_data and img_obj.size[0] > 0 and img_obj.size[1] > 0:
         w, h = img_obj.size[0], img_obj.size[1]
-        px = np.array(img_obj.pixels[:], dtype=np.float32).reshape((h, w, 4))
-        px = np.flipud(px)
+        px = np.empty(h * w * 4, dtype=np.float32)
+        img_obj.pixels.foreach_get(px)
+        px = np.flipud(px.reshape((h, w, 4)))
         return Image.fromarray(
             np.clip(px * 255.0, 0, 255).astype(np.uint8), mode="RGBA"
         )
@@ -271,12 +273,9 @@ def get_alpha_policy(role: str, mat_name: str = "", img_name: str = "") -> str:
     return "opaque"
 
 
-def sample_material_uv_pixels(mat_name, arr_rgba):
-    h, w, _ = arr_rgba.shape
-    if h <= 0 or w <= 0:
-        return 1.0, 1.0, 0.0, (1.0, 1.0, 1.0)
-
-    us, vs = [], []
+def build_mesh_uv_cache():
+    """一次性使用 foreach_get 向量化提取所有材质的 UV 采样点（替代 34×22万面纯 Python 重复遍历）。"""
+    uv_cache = {}
     for obj in bpy.data.objects:
         if (
             obj.type != "MESH"
@@ -286,34 +285,61 @@ def sample_material_uv_pixels(mat_name, arr_rgba):
         ):
             continue
         mesh = obj.data
-        slot_indices = {
-            idx for idx, m in enumerate(mesh.materials) if m and m.name == mat_name
-        }
-        if not slot_indices:
+        n_polys = len(mesh.polygons)
+        n_loops = len(mesh.loops)
+        if n_polys == 0 or n_loops == 0:
             continue
-        uv_data = mesh.uv_layers.active.data
-        for poly in mesh.polygons:
-            if poly.material_index in slot_indices:
-                cu = 0.0
-                cv = 0.0
-                cnt = 0
-                for l_idx in poly.loop_indices:
-                    u, v = uv_data[l_idx].uv
-                    us.append(u)
-                    vs.append(v)
-                    cu += u
-                    cv += v
-                    cnt += 1
-                if cnt > 0:
-                    us.append(cu / cnt)
-                    vs.append(cv / cnt)
 
-    if not us:
+        mat_idx = np.empty(n_polys, dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", mat_idx)
+
+        loop_start = np.empty(n_polys, dtype=np.int32)
+        mesh.polygons.foreach_get("loop_start", loop_start)
+
+        loop_total = np.empty(n_polys, dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", loop_total)
+
+        uv_arr = np.empty(n_loops * 2, dtype=np.float32)
+        mesh.uv_layers.active.data.foreach_get("uv", uv_arr)
+        uv_arr = uv_arr.reshape((n_loops, 2))
+
+        for s_idx, m in enumerate(mesh.materials):
+            if not m:
+                continue
+            mask = mat_idx == s_idx
+            if not np.any(mask):
+                continue
+            ls = loop_start[mask]
+            lt = loop_total[mask]
+            if len(ls) > 1024:
+                step = max(1, len(ls) // 1024)
+                ls = ls[::step]
+                lt = lt[::step]
+
+            i0 = np.clip(ls, 0, n_loops - 1)
+            i1 = np.clip(ls + 1, 0, n_loops - 1)
+            i2 = np.clip(ls + np.minimum(2, np.maximum(0, lt - 1)), 0, n_loops - 1)
+            c_uv = (uv_arr[i0] + uv_arr[i1] + uv_arr[i2]) * (1.0 / 3.0)
+            pts = np.concatenate((uv_arr[i0], c_uv), axis=0)
+
+            if m.name in uv_cache:
+                uv_cache[m.name] = np.concatenate((uv_cache[m.name], pts), axis=0)
+            else:
+                uv_cache[m.name] = pts
+    return uv_cache
+
+
+def sample_material_uv_pixels(mat_name, arr_rgba, uv_cache=None):
+    h, w, _ = arr_rgba.shape
+    if h <= 0 or w <= 0:
         return 1.0, 1.0, 0.0, (1.0, 1.0, 1.0)
 
-    step = max(1, len(us) // 1024)
-    su = np.mod(np.array(us[::step], dtype=np.float32), 1.0)
-    sv = 1.0 - np.mod(np.array(vs[::step], dtype=np.float32), 1.0)
+    pts = uv_cache.get(mat_name) if uv_cache is not None else None
+    if pts is None or len(pts) == 0:
+        return 1.0, 1.0, 0.0, (1.0, 1.0, 1.0)
+
+    su = np.mod(pts[:, 0], 1.0)
+    sv = 1.0 - np.mod(pts[:, 1], 1.0)
     ix = np.clip((su * (w - 1)).astype(np.int32), 0, w - 1)
     iy = np.clip((sv * (h - 1)).astype(np.int32), 0, h - 1)
 
@@ -423,10 +449,11 @@ def resize_if_needed(pil_img, max_size):
     scale = max_size / float(max(w, h))
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
-    return pil_img.resize((new_w, new_h), Image.Resampling.BICUBIC)
+    return pil_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
 
 def run(texture_dir=None, max_tex_size=1024):
+    t0 = time.perf_counter()
     scan_entries = discover_texture_scan_entries(texture_dir)
     tex_dirs = [d for d, _ in scan_entries]
     tex_index = build_texture_index(scan_entries)
@@ -439,7 +466,8 @@ def run(texture_dir=None, max_tex_size=1024):
     for d, rec in scan_entries:
         print(f"   📁 [贴图扫描目录] {d} ({'递归' if rec else '仅当前层'})")
 
-    raw_pil_cache = {}
+    uv_cache = build_mesh_uv_cache()
+    raw_arr_cache = {}
     manifest = {}
 
     for mat in bpy.data.materials:
@@ -466,7 +494,8 @@ def run(texture_dir=None, max_tex_size=1024):
         is_plus = is_plus_overlay_material(mat.name, base_img.name)
         is_sclera = is_sclera_material(mat.name, base_img.name)
 
-        if base_img.name not in raw_pil_cache:
+        # 先缩放到目标上限再转 NumPy 并缓存，避免 4K 原图重复转换和全尺寸膨胀
+        if base_img.name not in raw_arr_cache:
             dp = resolve_disk_path(base_img, tex_dirs, tex_index=tex_index)
             if (not dp or not os.path.exists(dp)) and not base_img.has_data:
                 try:
@@ -474,32 +503,50 @@ def run(texture_dir=None, max_tex_size=1024):
                 except Exception:
                     pass
             pil_b = image_to_pil_rgba(base_img, dp)
-            raw_pil_cache[base_img.name] = (pil_b, dp)
-        pil_base, disk_path = raw_pil_cache[base_img.name]
-        if pil_base is None:
+            if pil_b is not None:
+                pil_b = resize_if_needed(pil_b, max_tex_size)
+                arr_b = np.array(pil_b, dtype=np.float32)
+            else:
+                arr_b = None
+            raw_arr_cache[base_img.name] = (arr_b, dp, pil_b.size if pil_b else None)
+        arr_cached, disk_path, base_size = raw_arr_cache[base_img.name]
+        if arr_cached is None:
             print(
                 f"   ⚠️ [跳过贴图] 材质 [{mat.name}] 贴图 [{base_img.name}] 找不到磁盘文件且无内存像素"
             )
             continue
 
-        arr_raw = np.array(pil_base, dtype=np.float32)
-
         if alpha_img is not None:
-            if alpha_img.name not in raw_pil_cache:
+            if alpha_img.name not in raw_arr_cache:
                 adp = resolve_disk_path(alpha_img, tex_dirs, tex_index=tex_index)
-                raw_pil_cache[alpha_img.name] = (image_to_pil_rgba(alpha_img, adp), adp)
-            pil_a, _ = raw_pil_cache[alpha_img.name]
-            if pil_a is not None:
-                if pil_a.size != pil_base.size:
-                    pil_a = pil_a.resize(pil_base.size, Image.Resampling.BICUBIC)
-                arr_a = np.array(pil_a, dtype=np.float32)
+                pil_a = image_to_pil_rgba(alpha_img, adp)
+                if pil_a is not None:
+                    pil_a = resize_if_needed(pil_a, max_tex_size)
+                    arr_a_c = np.array(pil_a, dtype=np.float32)
+                else:
+                    arr_a_c = None
+                raw_arr_cache[alpha_img.name] = (
+                    arr_a_c,
+                    adp,
+                    pil_a.size if pil_a else None,
+                )
+            arr_a, _, a_size = raw_arr_cache[alpha_img.name]
+            arr_raw = arr_cached.copy()
+            if arr_a is not None:
+                if a_size != base_size:
+                    pil_a_r = Image.fromarray(
+                        np.clip(arr_a, 0, 255).astype(np.uint8), mode="RGBA"
+                    ).resize(base_size, Image.Resampling.BILINEAR)
+                    arr_a = np.array(pil_a_r, dtype=np.float32)
                 if np.all(arr_a[:, :, 3] >= 250):
                     arr_raw[:, :, 3] = np.mean(arr_a[:, :, :3], axis=2)
                 else:
                     arr_raw[:, :, 3] = arr_a[:, :, 3]
+        else:
+            arr_raw = arr_cached
 
         uv_min_a, uv_mean_a, uv_semi_frac, uv_rgb = sample_material_uv_pixels(
-            mat.name, arr_raw
+            mat.name, arr_raw, uv_cache=uv_cache
         )
 
         is_explicit_noalpha = (
@@ -514,7 +561,7 @@ def run(texture_dir=None, max_tex_size=1024):
         )
         if is_additive:
             uv_min_a, uv_mean_a, uv_semi_frac, uv_rgb = sample_material_uv_pixels(
-                mat.name, arr_work
+                mat.name, arr_work, uv_cache=uv_cache
             )
 
         orig_blend = wiring["blend_method"] or ""
@@ -525,8 +572,6 @@ def run(texture_dir=None, max_tex_size=1024):
             or wiring["alpha"] < 0.99
             or is_plus
         )
-        # 尊重原材质显式 blend_method == "BLEND"（如绝区零 叶瞬光 肌/肌2 的真实 alpha=0 镂空），
-        # 仅忽略 Blender 4.2+/5.0 默认挂在 face/skin/mouth_inner 上的 surface_render_method=BLENDED 误判
         if role in ("face", "skin", "mouth_inner") and not is_explicit_alpha_wired:
             blender_wants_alpha = orig_blend == "BLEND"
         elif role in ("cloth", "metal") and not is_explicit_alpha_wired:
@@ -571,16 +616,12 @@ def run(texture_dir=None, max_tex_size=1024):
             and uv_semi_frac <= 0.10
             and uv_min_a <= 0.15
         ):
-            # 几乎全是 0/1 二值镂空的皮肤/布料层（如 肌 semi=0.06, 肌2 semi=0.00）走 MASK，
-            # 避免 alpha=0 像素变黑或写隐形深度墙
             alpha_mode = "MASK"
         elif orig_blend == "BLEND":
             alpha_mode = "BLEND"
         elif (
             orig_blend in ("CLIP", "HASHED") and uv_mean_a >= 0.55 and uv_min_a <= 0.15
         ):
-            # 有真实 alpha=0 镂空且主体不透明的 HASHED/CLIP 材质（如 MI_Alpha1 [0.00..0.90]）走 MASK
-            # 无空洞的连续半透明白饰/纱（如 饰 [0.39..0.91]）落到下面走 BLEND
             alpha_mode = "MASK"
         elif wiring["uses_transparent_bsdf"] or uv_semi_frac > 0.35:
             alpha_mode = "BLEND"
@@ -597,30 +638,19 @@ def run(texture_dir=None, max_tex_size=1024):
 
         if job_key not in manifest:
             try:
-                arr_proc = arr_work.copy()
+                arr_proc = arr_work
                 if np.any(arr_proc[:, :, 3] < 250):
                     if has_alpha:
                         arr_proc = alpha_bleed_rgba(
-                            arr_proc, passes=8, valid_alpha_thresh=16.0
+                            arr_proc, passes=6, valid_alpha_thresh=16.0
                         )
-                    else:
+                    elif float(np.mean(arr_proc[:, :, 3] < 250)) > 0.0005:
                         opaque_thresh = (
                             235.0 if np.any(arr_proc[:, :, 3] >= 235.0) else 128.0
                         )
                         arr_proc = alpha_bleed_rgba(
-                            arr_proc, passes=24, valid_alpha_thresh=opaque_thresh
+                            arr_proc, passes=6, valid_alpha_thresh=opaque_thresh
                         )
-                        arr_proc[:, :, 3] = 255.0
-
-                pil_out = Image.fromarray(
-                    np.clip(arr_proc, 0, 255).astype(np.uint8), mode="RGBA"
-                )
-                pil_out = resize_if_needed(pil_out, max_tex_size)
-                arr_final = np.array(pil_out, dtype=np.float32)
-                if has_alpha:
-                    arr_final = alpha_bleed_rgba(
-                        arr_final, passes=4, valid_alpha_thresh=16.0
-                    )
 
                 short_hash = hashlib.md5(job_key.encode("utf-8")).hexdigest()[:6]
                 raw_base = os.path.basename(disk_path) if disk_path else base_img.name
@@ -633,20 +663,19 @@ def run(texture_dir=None, max_tex_size=1024):
                     lit_fname = f"{key_prefix}_lit.png"
                     lit_path = os.path.join(temp_dir, lit_fname)
                     Image.fromarray(
-                        np.clip(arr_final, 0, 255).astype(np.uint8), mode="RGBA"
-                    ).save(lit_path, format="PNG", optimize=True, compress_level=9)
+                        np.clip(arr_proc, 0, 255).astype(np.uint8), mode="RGBA"
+                    ).save(lit_path, format="PNG", compress_level=4)
                 else:
                     lit_fname = f"{key_prefix}_lit.jpg"
                     lit_path = os.path.join(temp_dir, lit_fname)
                     Image.fromarray(
-                        np.clip(arr_final[:, :, :3], 0, 255).astype(np.uint8),
+                        np.clip(arr_proc[:, :, :3], 0, 255).astype(np.uint8),
                         mode="RGB",
                     ).save(
                         lit_path,
                         format="JPEG",
                         quality=92,
                         subsampling=0,
-                        optimize=True,
                     )
 
                 # 严格按 Blender 节点接线烘焙自发光，绝不盲扫磁盘 *_E 贴图
@@ -664,7 +693,6 @@ def run(texture_dir=None, max_tex_size=1024):
                             format="JPEG",
                             quality=88,
                             subsampling=0,
-                            optimize=True,
                         )
 
                 manifest[job_key] = {
@@ -695,4 +723,6 @@ def run(texture_dir=None, max_tex_size=1024):
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-    print(f"✅ [步骤 4] 自动扫描并烘焙完成！缓存目录: {temp_dir}")
+    print(
+        f"✅ [步骤 4] 自动扫描并烘焙完成！耗时 {time.perf_counter() - t0:.2f}s | 缓存目录: {temp_dir}"
+    )

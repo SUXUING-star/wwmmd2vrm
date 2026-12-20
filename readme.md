@@ -1,13 +1,29 @@
+# Unified MMD to VRM 1.0 Converter
 
-# Wuthering Waves MMD to VRM 1.0 Converter
+As we all know, manually modifying original models in Blender / VRoid Studio is a f***ing painful process, and it often introduces hard-to-catch bugs.
 
-As we all know, manually modifying original models in Blender/VRoid Studio is a f***k*ing paiful process,and it often makes hard-to-catch bugs. 
+To solve this, I developed a `bpy`-based pipeline to automatically convert MMD models into the VRM 1.0 format.
 
-To solve this, I developed a bpy-based pipeline to automatically convert MMD models into the VRM 1.0 format.
+I got tired of maintaining several separate `xxxmmd2vrm` repos, so I merged them into this one. It's meant to handle mainstream MMD models (especially anime / gacha game rips), and I'm still working on covering more material/bone matching cases and fixing whatever unexpected bugs pop up.
 
-The repository is target to Wuthering Waves MMD Models Structure.It's for personal, educational, and non-commercial purposes.
+This repository is for personal, educational, and non-commercial purposes.
 
-[my related work](https://github.com/SUXUING-star/umammd2vrm)
+---
+
+## Supported & Tested Games
+
+Currently tested and compatible with MMD models from:
+
+- **Honkai: Star Rail**
+- **Genshin Impact**
+- **Zenless Zone Zero (ZZZ)**
+- **Neverness to Everness (NTE)**
+- **Wuthering Waves (WuWa)**
+- **Azur Promilia**
+- **Punishing: Gray Raven (PGR)**
+- **Snowbreak: Containment Zone**
+
+> Other mainstream MMD models with similar structures should also be compatible.
 
 ---
 
@@ -22,7 +38,7 @@ The repository is target to Wuthering Waves MMD Models Structure.It's for person
 
 ## Model Configuration (`config.json`)
 
-Each character directory in `public/` requires a `config.json` next to the `.blend` file.
+Each character directory in `public/` requires a `config.json` next to the `.blend` file. (Example below:)
 
 ```json
 {
@@ -55,23 +71,18 @@ Each character directory in `public/` requires a `config.json` next to the `.ble
 }
 ```
 
-
-
-
-
 ---
 
 ## Usage
 
 1. **Import PMX:** Import the `.pmx` model into Blender using `mmd_tools` and convert materials to Principled BSDF. Save the `.blend` file.
-2. **Verify Setup:** Ensure `config.json` and `Texture2D/`(or other name) are in the same folder as the `.blend` file.
-3. **Run Pipeline:** Open `blender.py` in Text Editor and edit the code path(the repsitory clone path),then you just copy the `blender.py` into the Blender's Text Editor,and click **Run Script**,the model will export in your project path.
-4. **Check Model**: Now you got a waifu VRM model with cute material like in game finally.
+2. **Verify Setup:** Ensure `config.json` and the texture folder (`Texture2D/`, `TEX/`, or whatever matches `texture_dir`) are in the same folder as the `.blend` file.
+3. **Run Pipeline:** Open `blender.py`, update the repository clone path in the code, copy the script into Blender's **Text Editor**, and click **Run Script**. The converted model will be exported to your project path.
+4. **Check Model:** Now you finally have a waifu VRM model with cute in-game-like materials.
+
 ![preview](public/preview.png)
 
-
 ---
-
 
 ## Pipeline Description
 
