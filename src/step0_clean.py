@@ -1,8 +1,10 @@
 import math
+import time
 from collections import defaultdict
 
 import bmesh
 import bpy
+import numpy as np
 from mathutils import Vector, kdtree
 
 from step0_mat_map import classify_surface_for_normals, extract_material_base_image
@@ -487,16 +489,18 @@ def repair_skin_normals(obj):
         loop_normals = [tuple(l.normal) for l in mesh.loops]
 
     slot_kinds = []
+    kind_mats = {"face_skin": [], "body_skin": [], "body_mixed": []}
     for mat in mesh.materials:
         if not mat:
             slot_kinds.append("other")
             continue
         b_img = extract_material_base_image(mat)
-        slot_kinds.append(
-            classify_surface_for_normals(
-                obj.name, mat.name, b_img.name if b_img else ""
-            )
+        kind = classify_surface_for_normals(
+            obj.name, mat.name, b_img.name if b_img else ""
         )
+        slot_kinds.append(kind)
+        if kind in kind_mats:
+            kind_mats[kind].append(mat.name)
 
     groups = {"face_skin": [], "body_skin": [], "body_mixed": []}
     for p_idx, poly in enumerate(mesh.polygons):
@@ -581,19 +585,25 @@ def repair_skin_normals(obj):
     mesh.update()
     print(
         f"   ✨ [{obj.name}] 法线重构完成: "
-        f"脸部={len(groups['face_skin'])}面, 纯皮肤={len(groups['body_skin'])}面, "
-        f"身体混合={len(groups['body_mixed'])}面 | 焊接代理裂缝={total_welded}点, 抚平同材质裂口={healed_cnt}点"
+        f"脸部={len(groups['face_skin'])}面{kind_mats['face_skin']}, "
+        f"纯皮肤={len(groups['body_skin'])}面{kind_mats['body_skin']}, "
+        f"身体混合={len(groups['body_mixed'])}面{kind_mats['body_mixed']} | "
+        f"焊接代理裂缝={total_welded}点, 抚平同材质裂口={healed_cnt}点"
     )
 
 
 def separate_coplanar_material_overlays(obj, offset=0.00025):
-    """检测重合材质面（含 顏+/腮红 等小面数贴片），按层级微推彻底消除 Z-fighting"""
+    """检测重合材质面（含 顏+/腮红 等小面数贴片），NumPy 向量化微推彻底消除 Z-fighting 与形态键卡死"""
+    t0 = time.perf_counter()
     mesh = obj.data
     if not mesh.polygons or len(mesh.materials) < 2:
         return
 
+    n_loops = len(mesh.loops)
     if hasattr(mesh, "corner_normals"):
-        exact_normals = [tuple(cn.vector) for cn in mesh.corner_normals]
+        n_buf = np.empty(n_loops * 3, dtype=np.float32)
+        mesh.corner_normals.foreach_get("vector", n_buf)
+        exact_normals = n_buf.reshape((n_loops, 3)).tolist()
     else:
         mesh.calc_normals_split()
         exact_normals = [tuple(l.normal) for l in mesh.loops]
@@ -643,8 +653,11 @@ def separate_coplanar_material_overlays(obj, offset=0.00025):
     if not pushed_slots:
         return
 
-    vert_deltas = {}
+    n_verts = len(mesh.vertices)
+    delta_arr = np.zeros((n_verts, 3), dtype=np.float32)
+    touched = set()
     separated_names = []
+
     for s_b, (s_root, layer_idx) in pushed_slots.items():
         exclusive_verts = set(slot_verts[s_b]) - set(slot_verts[s_root])
         for other_b, (other_root, other_layer) in pushed_slots.items():
@@ -656,11 +669,13 @@ def separate_coplanar_material_overlays(obj, offset=0.00025):
         step_offset = offset * layer_idx
         cnt = 0
         for v_idx in exclusive_verts:
-            if v_idx in vert_deltas:
+            if v_idx in touched:
                 continue
             d = dirs_b.get(v_idx, Vector((0.0, 0.0, 0.0)))
             if d.length_squared > 1e-12:
-                vert_deltas[v_idx] = d.normalized() * step_offset
+                dn = d.normalized() * step_offset
+                delta_arr[v_idx] = (dn.x, dn.y, dn.z)
+                touched.add(v_idx)
                 cnt += 1
         if cnt:
             mat_a = (
@@ -669,57 +684,77 @@ def separate_coplanar_material_overlays(obj, offset=0.00025):
             mat_b = mesh.materials[s_b].name if mesh.materials[s_b] else str(s_b)
             separated_names.append(f"{mat_b}(覆盖{mat_a} L{layer_idx}, {cnt}点)")
 
-    if not vert_deltas:
+    if not touched:
         return
 
-    for v_idx, delta in vert_deltas.items():
-        mesh.vertices[v_idx].co += delta
+    flat_delta = delta_arr.ravel()
+    buf = np.empty(n_verts * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", buf)
+    buf += flat_delta
+    mesh.vertices.foreach_set("co", buf)
 
     if mesh.shape_keys and len(mesh.shape_keys.key_blocks) > 0:
         for kb in mesh.shape_keys.key_blocks:
-            for v_idx, delta in vert_deltas.items():
-                kb.data[v_idx].co += delta
+            kb.data.foreach_get("co", buf)
+            buf += flat_delta
+            kb.data.foreach_set("co", buf)
 
     mesh.update()
     if hasattr(mesh, "use_auto_smooth"):
         mesh.use_auto_smooth = True
     mesh.normals_split_custom_set(exact_normals)
     mesh.update()
-    print(f"   🛡️ [{obj.name}] 已按层级分离重合材质层: {', '.join(separated_names)}")
+    print(
+        f"   🛡️ [{obj.name}] 已按层级分离重合材质层 ({time.perf_counter() - t0:.2f}s): "
+        f"{', '.join(separated_names)}"
+    )
 
 
 def push_vertices_along_normals(obj, strength=0.0004):
     mesh = obj.data
+    v_count = len(mesh.vertices)
+    if v_count == 0:
+        return
+
+    n_loops = len(mesh.loops)
     if hasattr(mesh, "corner_normals"):
-        exact_normals = [tuple(cn.vector) for cn in mesh.corner_normals]
+        n_buf = np.empty(n_loops * 3, dtype=np.float32)
+        mesh.corner_normals.foreach_get("vector", n_buf)
+        exact_arr = n_buf.reshape((n_loops, 3))
     else:
         mesh.calc_normals_split()
-        exact_normals = [tuple(l.normal) for l in mesh.loops]
+        exact_arr = np.array([tuple(l.normal) for l in mesh.loops], dtype=np.float32)
 
-    v_count = len(mesh.vertices)
-    vert_dirs = [Vector((0.0, 0.0, 0.0)) for _ in range(v_count)]
-    for l_idx, loop in enumerate(mesh.loops):
-        vert_dirs[loop.vertex_index] += Vector(exact_normals[l_idx])
+    loop_v = np.empty(n_loops, dtype=np.int32)
+    mesh.loops.foreach_get("vertex_index", loop_v)
 
-    for i in range(v_count):
-        if vert_dirs[i].length_squared > 1e-12:
-            vert_dirs[i].normalize()
-        else:
-            vert_dirs[i] = Vector(mesh.vertices[i].normal)
+    vert_dirs = np.zeros((v_count, 3), dtype=np.float32)
+    np.add.at(vert_dirs, loop_v, exact_arr)
+    lengths = np.linalg.norm(vert_dirs, axis=1, keepdims=True)
+    valid = lengths[:, 0] > 1e-6
+    vert_dirs[valid] /= lengths[valid]
+    if not np.all(valid):
+        vn = np.empty(v_count * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("normal", vn)
+        vert_dirs[~valid] = vn.reshape((v_count, 3))[~valid]
+
+    flat_delta = (vert_dirs * float(strength)).ravel()
+    buf = np.empty(v_count * 3, dtype=np.float32)
 
     if mesh.shape_keys and len(mesh.shape_keys.key_blocks) > 0:
         for kb in mesh.shape_keys.key_blocks:
-            for i, kb_vert in enumerate(kb.data):
-                kb_vert.co += vert_dirs[i] * strength
-        mesh.update()
+            kb.data.foreach_get("co", buf)
+            buf += flat_delta
+            kb.data.foreach_set("co", buf)
     else:
-        for i, vert in enumerate(mesh.vertices):
-            vert.co += vert_dirs[i] * strength
-        mesh.update()
+        mesh.vertices.foreach_get("co", buf)
+        buf += flat_delta
+        mesh.vertices.foreach_set("co", buf)
+    mesh.update()
 
     if hasattr(mesh, "use_auto_smooth"):
         mesh.use_auto_smooth = True
-    mesh.normals_split_custom_set(exact_normals)
+    mesh.normals_split_custom_set(exact_arr.tolist())
     mesh.update()
 
 
