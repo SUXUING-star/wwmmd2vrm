@@ -37,10 +37,63 @@ _SKIP_TEX_DIRS = {
     ".git",
 }
 
+_PRIMARY_TEX_DIR_TOKENS = ("textures", "texture", "tex")
+_SECONDARY_TEX_DIR_TOKENS = (
+    "other",
+    "backup",
+    "raw",
+    "orig",
+    "original",
+    "old",
+    "unused",
+    "extra",
+    "source",
+)
+
+_DIFFUSE_SUFFIX_RE = re.compile(
+    r"_(?:d|diff|diffuse|albedo|basecolor|base_color|bc|col|color|c)$",
+    re.IGNORECASE,
+)
+
+_EMISSIVE_SUFFIX_CANDS = (
+    "_e",
+    "_em",
+    "_emi",
+    "_emissive",
+    "_emission",
+    "_glow",
+    "_il",
+    "_illum",
+    "_lum",
+)
+
+_HINT_EXTRA_SUFFIXES = (
+    "_n",
+    "_hn",
+    "_nm",
+    "_normal",
+    "_p",
+    "_rm",
+    "_orm",
+    "_rs",
+    "_sw_m",
+    "_hl_m",
+)
+
 
 def _clean_path_basename(path_or_name: str) -> str:
     norm = (path_or_name or "").replace("\\", "/")
     return os.path.basename(norm)
+
+
+def _dir_priority_key(dir_name: str):
+    """确保 textures/tex 优先于 other tex/backup/raw，防止同名底图被未改版原图覆盖。"""
+    low = (dir_name or "").strip().lower()
+    if low in _PRIMARY_TEX_DIR_TOKENS:
+        return (0, low)
+    if any(tok in low for tok in _SECONDARY_TEX_DIR_TOKENS):
+        return (2, low)
+    return (1, low)
 
 
 def _is_covered_by_recursive(path, entries):
@@ -148,11 +201,14 @@ def build_texture_index(texture_dirs_or_entries):
             continue
         if recursive:
             for root, dirs, files in os.walk(base_dir):
-                dirs[:] = [
-                    d
-                    for d in sorted(dirs)
-                    if d.lower() not in _SKIP_TEX_DIRS and not d.startswith(".")
-                ]
+                dirs[:] = sorted(
+                    (
+                        d
+                        for d in dirs
+                        if d.lower() not in _SKIP_TEX_DIRS and not d.startswith(".")
+                    ),
+                    key=_dir_priority_key,
+                )
                 for fname in sorted(files):
                     ext = os.path.splitext(fname)[1].lower()
                     if ext not in _SUPPORTED_EXTS:
@@ -177,6 +233,64 @@ def build_texture_index(texture_dirs_or_entries):
                 pass
 
     return by_filename, by_stem
+
+
+def _strip_diffuse_suffix(stem_low: str) -> str:
+    return _DIFFUSE_SUFFIX_RE.sub("", stem_low)
+
+
+def find_companion_emissive_path(base_img, base_disk_path, tex_index, role):
+    """
+    仅在节点树未接自发光时，按精确同 stem + 标准自发光后缀配对：
+    如 T_actor_pelica_cloth_01_D.png -> T_actor_pelica_cloth_01_E.png
+    绝不跨前缀盲扫公共贴图。
+    """
+    if role in ("lash_brow", "mouth_inner"):
+        return None
+    _, by_stem = tex_index
+    raw_names = []
+    if base_disk_path:
+        raw_names.append(os.path.basename(base_disk_path))
+    if base_img and base_img.name:
+        raw_names.append(re.sub(r"\.\d{3}$", "", _clean_path_basename(base_img.name)))
+
+    checked_bases = set()
+    for rn in raw_names:
+        stem_low = os.path.splitext(rn)[0].lower()
+        if not stem_low:
+            continue
+        base_stem = _strip_diffuse_suffix(stem_low)
+        for cand_base in (base_stem, stem_low):
+            if not cand_base or cand_base in checked_bases:
+                continue
+            checked_bases.add(cand_base)
+            for suf in _EMISSIVE_SUFFIX_CANDS:
+                hit = by_stem.get(f"{cand_base}{suf}")
+                if hit and os.path.isfile(hit):
+                    return hit
+    return None
+
+
+def find_unwired_extra_map_names(base_img, base_disk_path, tex_index):
+    """仅用于日志诊断：报告磁盘同 stem 存在哪些未接线的附加贴图。"""
+    _, by_stem = tex_index
+    rn = (
+        os.path.basename(base_disk_path)
+        if base_disk_path
+        else re.sub(
+            r"\.\d{3}$", "", _clean_path_basename(base_img.name if base_img else "")
+        )
+    )
+    stem_low = os.path.splitext(rn)[0].lower()
+    if not stem_low:
+        return []
+    base_stem = _strip_diffuse_suffix(stem_low)
+    found = []
+    for suf in _HINT_EXTRA_SUFFIXES:
+        hit = by_stem.get(f"{base_stem}{suf}")
+        if hit:
+            found.append(os.path.basename(hit))
+    return found
 
 
 def resolve_disk_path(img, texture_dirs, tex_index=None):
@@ -235,6 +349,25 @@ def image_to_pil_rgba(img_obj, disk_path):
     return None
 
 
+def _bake_emissive_to_rgb(pil_e_rgba, max_tex_size):
+    """将自发光 RGBA 图按 Alpha 预乘黑底（防透明区脏色泄漏），并过滤纯黑废图。"""
+    if pil_e_rgba is None:
+        return None, "missing"
+    pil_e_rgba = resize_if_needed(pil_e_rgba.convert("RGBA"), max_tex_size)
+    arr = np.array(pil_e_rgba, dtype=np.float32)
+    alpha = arr[:, :, 3]
+    rgb = arr[:, :, :3]
+    if np.any(alpha < 245.0):
+        rgb = rgb * (alpha[:, :, None] / 255.0)
+    luma = np.max(rgb, axis=2)
+    max_val = float(np.max(luma))
+    lit_ratio = float(np.mean(luma > 20.0))
+    if max_val < 30.0 or lit_ratio < 0.0002:
+        return None, f"empty_or_dark(max={max_val:.0f}, lit={lit_ratio * 100:.3f}%)"
+    pil_rgb = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB")
+    return pil_rgb, f"ok(max={max_val:.0f}, lit={lit_ratio * 100:.2f}%)"
+
+
 def is_plus_overlay_material(mat_name: str, img_name: str = "") -> bool:
     m = re.sub(r"\.\d{3}$", "", (mat_name or "").strip().lower())
     i = re.sub(r"\.\d{3}$", "", (img_name or "").strip().lower())
@@ -274,7 +407,7 @@ def get_alpha_policy(role: str, mat_name: str = "", img_name: str = "") -> str:
 
 
 def build_mesh_uv_cache():
-    """一次性使用 foreach_get 向量化提取所有材质的 UV 采样点（替代 34×22万面纯 Python 重复遍历）。"""
+    """一次性使用 foreach_get 向量化提取所有材质的 UV 采样点。"""
     uv_cache = {}
     for obj in bpy.data.objects:
         if (
@@ -468,6 +601,7 @@ def run(texture_dir=None, max_tex_size=1024):
 
     uv_cache = build_mesh_uv_cache()
     raw_arr_cache = {}
+    reported_extras = set()
     manifest = {}
 
     for mat in bpy.data.materials:
@@ -494,7 +628,6 @@ def run(texture_dir=None, max_tex_size=1024):
         is_plus = is_plus_overlay_material(mat.name, base_img.name)
         is_sclera = is_sclera_material(mat.name, base_img.name)
 
-        # 先缩放到目标上限再转 NumPy 并缓存，避免 4K 原图重复转换和全尺寸膨胀
         if base_img.name not in raw_arr_cache:
             dp = resolve_disk_path(base_img, tex_dirs, tex_index=tex_index)
             if (not dp or not os.path.exists(dp)) and not base_img.has_data:
@@ -544,6 +677,22 @@ def run(texture_dir=None, max_tex_size=1024):
                     arr_raw[:, :, 3] = arr_a[:, :, 3]
         else:
             arr_raw = arr_cached
+
+        # 自发光贴图来源：优先节点接线，未接线时精确同 stem 匹配 *_E/_EMI/_EMISSIVE/_GLOW/_IL
+        emi_disk_path = None
+        emi_source_label = "none"
+        if emissive_src_img is not None:
+            emi_disk_path = resolve_disk_path(
+                emissive_src_img, tex_dirs, tex_index=tex_index
+            )
+            emi_source_label = f"node:{emissive_src_img.name}"
+        else:
+            comp_emi = find_companion_emissive_path(
+                base_img, disk_path, tex_index, role
+            )
+            if comp_emi is not None:
+                emi_disk_path = comp_emi
+                emi_source_label = f"stem:{os.path.basename(comp_emi)}"
 
         uv_min_a, uv_mean_a, uv_semi_frac, uv_rgb = sample_material_uv_pixels(
             mat.name, arr_raw, uv_cache=uv_cache
@@ -633,8 +782,7 @@ def run(texture_dir=None, max_tex_size=1024):
         )
 
         a_tag = alpha_img.name if alpha_img else "none"
-        e_tag = emissive_src_img.name if emissive_src_img else "none"
-        job_key = f"{base_img.name}::{a_tag}::{e_tag}::{alpha_mode}::{int(is_additive)}"
+        job_key = f"{base_img.name}::{a_tag}::{emi_source_label}::{alpha_mode}::{int(is_additive)}"
 
         if job_key not in manifest:
             try:
@@ -678,21 +826,27 @@ def run(texture_dir=None, max_tex_size=1024):
                         subsampling=0,
                     )
 
-                # 严格按 Blender 节点接线烘焙自发光，绝不盲扫磁盘 *_E 贴图
                 emi_fname = None
-                if emissive_src_img is not None:
-                    edp = resolve_disk_path(
-                        emissive_src_img, tex_dirs, tex_index=tex_index
+                emi_note = ""
+                if emissive_src_img is not None or emi_disk_path is not None:
+                    pil_e_rgba = image_to_pil_rgba(emissive_src_img, emi_disk_path)
+                    pil_e_rgb, emi_status = _bake_emissive_to_rgb(
+                        pil_e_rgba, max_tex_size
                     )
-                    pil_e = image_to_pil_rgba(emissive_src_img, edp)
-                    if pil_e is not None:
-                        pil_e = resize_if_needed(pil_e.convert("RGB"), max_tex_size)
+                    if pil_e_rgb is not None:
                         emi_fname = f"{key_prefix}_emi.jpg"
-                        pil_e.save(
+                        pil_e_rgb.save(
                             os.path.join(temp_dir, emi_fname),
                             format="JPEG",
                             quality=88,
                             subsampling=0,
+                        )
+                        emi_note = (
+                            f", emi={emi_fname} ({emi_source_label}, {emi_status})"
+                        )
+                    else:
+                        print(
+                            f"   ℹ️ [跳过自发光] {raw_base} 候选 {emi_source_label} -> {emi_status}"
                         )
 
                 manifest[job_key] = {
@@ -704,10 +858,19 @@ def run(texture_dir=None, max_tex_size=1024):
                     "is_dead_spa_overlay": dead_spa,
                 }
                 size_kb = os.path.getsize(lit_path) // 1024
-                emi_note = f", emi={emi_fname}" if emi_fname else ""
                 print(
                     f"   ✅ [贴图烘焙] {raw_base} -> {lit_fname} ({size_kb} KB, alpha={alpha_mode}{emi_note})"
                 )
+
+                if base_img.name not in reported_extras:
+                    reported_extras.add(base_img.name)
+                    extras = find_unwired_extra_map_names(
+                        base_img, disk_path, tex_index
+                    )
+                    if extras:
+                        print(
+                            f"      ℹ️ [未接线附加图] {raw_base} 同前缀存在: {', '.join(extras)}（MToon 未自动猜通道）"
+                        )
             except Exception as e:
                 print(f"   ⚠️ 贴图 [{job_key}] 烘焙失败: {e}")
 
