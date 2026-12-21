@@ -13,8 +13,8 @@ from step0_springbone import (
 from step1_bone_map import (
     BASE_BONE_RENAME_MAP,
     FLATTEN_CONTROL_BONES,
-    GARBAGE_BONE_KEYWORDS,
     canonicalize_mmd_lr_name,
+    is_garbage_bone_name,
     is_physics_or_spring_bone,
     translate_non_ascii_bone_name,
 )
@@ -67,20 +67,16 @@ def run(
     print(">>> [步骤 1] 规整 MMD 骨骼命名、保护弹簧骨与校验躯干/脚踝/眼部链路...")
     armature_obj = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
     if armature_obj:
-        # 强制重置 Rest Pose 坐标系并下沉接地，解决原作者浮空在半空中的问题
         reset_rest_pose_and_ground(armature_obj, ground_to_zero=ground_to_zero)
 
-        # 第一道闸门：彻底粉碎历史残存快照
         if SNAPSHOT_PROP in armature_obj:
             try:
                 del armature_obj[SNAPSHOT_PROP]
             except Exception:
                 pass
 
-        # 此时 MMD 刚体还在且骨架已重置，抓取最准确的实时刚体物理拓扑
         snapshot_mmd_physics_to_armature(armature_obj, overwrite=True)
 
-        # 快照抓取完成后立即清理全部刚体/关节对象，避免干扰后续绑定与裁剪
         removed_phys = 0
         for obj in list(bpy.data.objects):
             if is_mmd_physics_object(obj):
@@ -153,10 +149,7 @@ def run(
         to_remove = {
             b.name
             for b in eb
-            if (
-                any(kw in b.name for kw in GARBAGE_BONE_KEYWORDS)
-                or b.name.endswith("IK")
-            )
+            if is_garbage_bone_name(b.name)
             and b.name not in weighted_bones
             and b.name not in existing_spring_bones
         }
@@ -248,7 +241,6 @@ def run(
             elif b.name == "肩.R":
                 rename_map[b.name] = "ShoulderR"
 
-        # 严格互斥：选定了 D 骨就清除同部位非 D 骨的映射，防止两根骨抢同一个标准名
         def _apply_variant(use_d, keys_d, keys_base, target_name):
             if use_d:
                 for k in keys_base:

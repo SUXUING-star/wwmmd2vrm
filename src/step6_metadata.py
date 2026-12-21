@@ -1,10 +1,11 @@
 import json
 import os
-import re
 import struct
 
 import bpy
 import numpy as np
+
+from step1_bone_map import classify_gltf_spring_category
 
 COMP_SIZE = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
 TYPE_COUNT = {
@@ -338,31 +339,7 @@ def compact_vrm_morphs_sparse(vrm_path):
 
 
 def _classify_gltf_spring_type(sname, root_bone_name):
-    comb = f"{sname} {root_bone_name}".lower()
-    if any(k in comb for k in ("bust", "boob", "oppai", "mune", "breast", "乳", "胸")):
-        return "bust"
-    if any(
-        k in comb
-        for k in (
-            "skirt",
-            "dress",
-            "gown",
-            "robe",
-            "coat",
-            "cloak",
-            "apron",
-            "スカート",
-            "裾",
-            "裙",
-            "front_skirt",
-            "side_skirt",
-            "cape",
-            "マント",
-            "披风",
-        )
-    ) or bool(re.search(r"(?:^|[_\-\s\.\d])(?:qun|piao|liusu)(?:$|[_\-\s\.\d])", comb)):
-        return "skirt"
-    return "hair_other"
+    return classify_gltf_spring_category(sname, root_bone_name)
 
 
 def inspect_exported_vrm(vrm_path):

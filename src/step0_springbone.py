@@ -1,9 +1,11 @@
 import json
 
 import bpy
-from mathutils import Vector
 
-from step1_bone_map import is_physics_or_spring_bone
+from step1_bone_map import (
+    is_physics_or_spring_bone,
+    is_priority_spring_root_name,
+)
 from utils.spring_solver import solve_chain_spring_params
 from utils.spring_utils import (
     SNAPSHOT_PROP,
@@ -22,10 +24,7 @@ _classify_spring_part = classify_spring_part
 
 
 def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
-    """
-    仅剔除完全是另一条长链真子集的冗余片段，
-    绝对保留从同一个分叉根（如 Bone_Piao061_M）分出的所有左、右、中对称独立分支！
-    """
+    """仅剔除完全是另一条长链真子集的冗余片段，保留所有对称分叉分支。"""
     bones = armature_obj.data.bones
     valid_entries = []
     for idx, cat, valid_bones in pre_chains:
@@ -39,7 +38,6 @@ def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
         is_strict_subset = False
         for j, other_tup in enumerate(all_tuples):
             if i != j and len(other_tup) > len(b_tup):
-                # 检查 b_tup 是否是 other_tup 的子切片
                 for start_k in range(len(other_tup) - len(b_tup) + 1):
                     if other_tup[start_k : start_k + len(b_tup)] == b_tup:
                         is_strict_subset = True
@@ -333,28 +331,7 @@ def get_snapshot_priority_spring_roots(armature_obj):
         root_b = joints[0].get("bone")
         if not root_b:
             continue
-        r_low = root_b.lower()
-        if part in ("bust", "front_skirt", "side_skirt", "skirt") or any(
-            k in r_low
-            for k in (
-                "skirt",
-                "qun",
-                "dress",
-                "piao",
-                "飘",
-                "gown",
-                "robe",
-                "cloak",
-                "apron",
-                "liusu",
-                "流苏",
-                "bust",
-                "boob",
-                "oppai",
-                "裙",
-                "胸",
-            )
-        ):
+        if is_priority_spring_root_name(root_b, part=part):
             names.add(root_b)
     return names
 

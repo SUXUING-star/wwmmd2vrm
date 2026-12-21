@@ -8,6 +8,16 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
+from step1_bone_map import (
+    BUST_KEYWORDS,
+    NON_SPRING_LIMB_KEYWORDS,
+    classify_spring_part_name,
+    is_bust_bone_name,
+    is_bust_spatial_excluded_name,
+    is_excluded_from_spring_name,
+    is_non_bust_part_name,
+)
+
 SNAPSHOT_PROP = "ww_mmd_spring_snapshot"
 
 BODY_COLLIDER_KEYWORDS = (
@@ -41,114 +51,16 @@ BODY_COLLIDER_KEYWORDS = (
     "足首",
 )
 
-NON_SPRING_LIMB_KEYWORDS = (
-    "hips",
-    "spine",
-    "chest",
-    "upperchest",
-    "neck",
-    "head",
-    "pelvis",
-    "root",
-    "全ての親",
-    "全ての亲",
-    "センター",
-    "腰",
-    "下半身",
-    "上半身",
-    "首",
-    "頭",
-    "头",
-    "目",
-    "指",
-    "腕",
-    "ひじ",
-    "手首",
-    "shoulder",
-    "arm",
-    "hand",
-    "足",
-    "ひざ",
-    "足首",
-    "つま先",
-    "leg",
-    "foot",
-    "toe",
-    "ankle",
-    "shoe",
-    "boot",
-    "heel",
-    "sock",
-    "stocking",
-    "knee",
-    "thigh",
-    "calf",
-    "靴",
-    "鞋",
-    "袜",
+_FRONT_TOKEN_RE = re.compile(
+    r"(?:^|[_\-\s\.\d])(?:front|mae|qianqun|frontskirt|qun_0_0|qun_0_1)(?:$|[_\-\s\.\d])",
+    re.IGNORECASE,
 )
-
-BUST_KEYWORDS = (
-    "bust",
-    "boob",
-    "oppai",
-    "breast",
-    "mune",
-    "乳",
-    "おっぱい",
+_BACK_TOKEN_RE = re.compile(
+    r"(?:^|[_\-\s\.\d])(?:back|ushiro|houqun|backskirt)(?:$|[_\-\s\.\d])",
+    re.IGNORECASE,
 )
-
-_BUST_DECOR_EXCLUSIONS = (
-    "饰",
-    "飾",
-    "花",
-    "带",
-    "帯",
-    "链",
-    "鎖",
-    "铃",
-    "鈴",
-    "扣",
-    "纽",
-    "紐",
-    "甲",
-    "铠",
-    "鎧",
-    "衣",
-    "服",
-    "襟",
-    "领",
-    "領",
-    "结",
-    "結",
-    "リボン",
-    "フリル",
-    "ribbon",
-    "brooch",
-    "pin",
-    "bow",
-    "tie",
-    "charm",
-    "bell",
-    "lace",
-    "frill",
-    "collar",
-    "armor",
-    "cloth",
-    "gem",
-    "skirt",
-    "sleeve",
-    "調整",
-    "调整",
-    "制御",
-    "控制",
-    "adjust",
-    "ctrl",
-    "control",
-)
-
-_PINYIN_SPRING_REGEX = re.compile(
-    r"(?:^|[_\-\s\.\d])(?:qun|piao|liusu|xiu|liuhai|toufa|fa)(?:$|[_\-\s\.\d])",
+_BANGS_TOKEN_RE = re.compile(
+    r"(?:^|[_\-\s\.\d])(?:front|mae|bang|bangs|liuhai|daimao)(?:$|[_\-\s\.\d])",
     re.IGNORECASE,
 )
 
@@ -160,223 +72,6 @@ def is_ancestor(bone, maybe_ancestor):
             return True
         cur = cur.parent
     return False
-
-
-def is_bust_bone_name(bone_name: str) -> bool:
-    low = bone_name.lower()
-    if any(ex in low for ex in _BUST_DECOR_EXCLUSIONS):
-        return False
-    if any(k in low for k in BUST_KEYWORDS):
-        return True
-    if "胸" in low:
-        if low in (
-            "胸部",
-            "上半身",
-            "上半身2",
-            "上半身3",
-            "spine",
-            "chest",
-            "upperchest",
-        ):
-            return False
-        return True
-    if re.search(r"(^|[_\.\-\s])chest[_\.\-\s]*(l|r|left|right)($|[_\.\-\s\d])", low):
-        return True
-    if re.search(r"(^|[_\.\-\s])(left|right|l|r)[_\.\-\s]+chest($|[_\.\-\s\d])", low):
-        return True
-    return False
-
-
-def is_bust_bone_spatial(bone, bones_dict):
-    if is_bust_bone_name(bone.name):
-        return True
-    chest = next(
-        (
-            bones_dict[c]
-            for c in ("UpperChest", "Chest", "上半身2", "上半身")
-            if c in bones_dict
-        ),
-        None,
-    )
-    if not chest:
-        return False
-    if bone.parent and (bone.parent == chest or is_ancestor(bone, chest)):
-        dy = bone.head_local.y - chest.head_local.y
-        dz = abs(bone.head_local.z - chest.head_local.z)
-        if dy < -0.015 and dz < 0.18:
-            b_low = bone.name.lower()
-            if not any(ex in b_low for ex in _BUST_DECOR_EXCLUSIONS):
-                return True
-    return False
-
-
-def is_excluded_from_spring(bone_name: str) -> bool:
-    low = bone_name.lower()
-    if is_bust_bone_name(bone_name):
-        return False
-    if any(
-        sk in low
-        for sk in (
-            "skirt",
-            "スカート",
-            "裙",
-            "飘",
-            "流苏",
-            "tassel",
-            "cape",
-            "マント",
-            "披风",
-            "cloth",
-            "coat",
-            "cloak",
-            "dress",
-            "gown",
-            "robe",
-            "hem",
-            "drape",
-            "veil",
-            "sash",
-            "apron",
-            "エプロン",
-            "裾",
-            "腰布",
-            "前垂",
-            "前掛",
-            "ribbon",
-            "リボン",
-            "frill",
-            "フリル",
-            "sleeve",
-            "袖",
-            "earring",
-            "headband",
-            "armlet",
-            "hair",
-            "bangs",
-            "ahoge",
-            "twintail",
-            "ponytail",
-            "braid",
-            "sideburn",
-            "髪",
-            "髮",
-            "发",
-            "アホ毛",
-            "もみあげ",
-            "ツイン",
-            "ポニ",
-            "刘海",
-            "劉海",
-            "马尾",
-            "馬尾",
-            "辫",
-            "辮",
-            "鬓",
-            "鬢",
-            "毛",
-            "吊带",
-            "strap",
-            "胸针",
-            "tail",
-            "wing",
-        )
-    ) or bool(_PINYIN_SPRING_REGEX.search(low)):
-        return False
-    if re.search(
-        r"(?:^|[_\.\-\s])(thumb|index|middle|ring|little)(?:finger|[_\.\-\s\d]|$)", low
-    ):
-        return True
-    if re.search(r"(?:^|[_\.\-\s])eye(?:[_\.\-\s\d]|$)", low):
-        return True
-    return any(kw in low for kw in NON_SPRING_LIMB_KEYWORDS)
-
-
-def classify_spring_part(name: str) -> str:
-    if is_bust_bone_name(name):
-        return "bust"
-    low = name.lower()
-    if any(
-        k in low
-        for k in (
-            "吊带",
-            "strap",
-            "胸针",
-            "brooch",
-            "徽章",
-            "badge",
-            "项链",
-            "necklace",
-            "挂件",
-        )
-    ):
-        return "strap_accessory"
-    if any(k in low for k in ("袖", "sleeve", "sode", "cuff")) or re.search(
-        r"(?:^|[_\-\s\.\d])xiu(?:$|[_\-\s\.\d])", low
-    ):
-        return "sleeve"
-    if any(
-        k in low
-        for k in (
-            "前髪",
-            "刘海",
-            "bangs",
-            "ahoge",
-            "アホ毛",
-            "sideburn",
-            "もみあげ",
-        )
-    ) or re.search(r"(?:^|[_\-\s\.\d])liuhai(?:$|[_\-\s\.\d])", low):
-        return "bangs"
-    if any(
-        k in low
-        for k in (
-            "髪",
-            "髮",
-            "发",
-            "hair",
-            "twin",
-            "pony",
-            "braid",
-            "ツイン",
-            "ポニ",
-            "辮",
-            "辫",
-        )
-    ) or re.search(r"(?:^|[_\-\s\.\d])(?:toufa|fa)(?:$|[_\-\s\.\d])", low):
-        return "hair"
-    if any(
-        k in low
-        for k in (
-            "スカート",
-            "skirt",
-            "飘",
-            "流苏",
-            "tassel",
-            "マント",
-            "cape",
-            "cloak",
-            "裾",
-            "裙",
-            "cloth",
-            "dress",
-            "gown",
-            "robe",
-            "coat",
-            "hem",
-            "drape",
-            "veil",
-            "sash",
-            "apron",
-            "エプロン",
-            "frill",
-            "フリル",
-            "披风",
-            "腰布",
-            "前垂",
-        )
-    ) or re.search(r"(?:^|[_\-\s\.\d])(?:qun|piao|liusu)(?:$|[_\-\s\.\d])", low):
-        return "skirt"
-    return "other"
 
 
 def detect_model_forward_axis(bones):
@@ -411,17 +106,79 @@ def detect_model_forward_axis(bones):
     return Vector((0.0, -1.0, 0.0))
 
 
-def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
+def is_bust_bone_spatial(bone, bones_dict, fwd_dir=None):
+    """
+    严格的胸骨空间兜底判定：
+    1. 显式胸骨名直接通过；
+    2. 命中任何服装/裙/外套/领/帽/飘带/发/饰品/控制骨/base/pointer/jnt/pai 排除词直接否决；
+    3. 存在 4 节及以上子树（典型外套/裙链/长飘带）直接否决；
+    4. 仅接受挂在 UpperChest/Chest 正前方安全盒内的短骨。
+    """
+    if is_bust_bone_name(bone.name):
+        return True
+    if is_bust_spatial_excluded_name(bone.name):
+        return False
+    if len(getattr(bone, "children_recursive", ())) >= 4:
+        return False
+
+    chest = next(
+        (
+            bones_dict[c]
+            for c in ("UpperChest", "Chest", "上半身2", "上半身")
+            if c in bones_dict
+        ),
+        None,
+    )
+    if not chest:
+        return False
+    if not (bone.parent and (bone.parent == chest or is_ancestor(bone, chest))):
+        return False
+
+    if fwd_dir is None:
+        fwd_dir = detect_model_forward_axis(bones_dict)
+    dx = bone.head_local.x - chest.head_local.x
+    dy = bone.head_local.y - chest.head_local.y
+    dz = abs(bone.head_local.z - chest.head_local.z)
+    fwd_off = dx * fwd_dir.x + dy * fwd_dir.y
+    return fwd_off > 0.015 and dz < 0.16 and abs(dx) < 0.22
+
+
+def is_excluded_from_spring(bone_name: str) -> bool:
+    return is_excluded_from_spring_name(bone_name)
+
+
+def classify_spring_part(name: str) -> str:
+    return classify_spring_part_name(name)
+
+
+def classify_chain_part_spatial(chain_bones, bones, fwd_dir=None):
+    """
+    互斥优先级判定：
+    1. 链上存在显式胸骨名 -> bust
+    2. 根节点明确语义 (bust / strap_accessory / sleeve) -> 直接返回，防止被胸骨空间规则或头/腰层级误劫持
+    3. 仅当无明确语义且为短链 (<=3 节、垂坠 <0.14m、无子树分叉) 时，允许空间位置兜底猜 bust
+    4. 头发/刘海判定：基于明确语义或头骨祖先 + 前向投影
+    5. 裙摆/外套判定：基于明确语义或腰下挂载 + 前向投影细分 front_skirt / side_skirt / skirt
+    """
+    if not chain_bones:
+        return "other"
+
+    if fwd_dir is None:
+        fwd_dir = detect_model_forward_axis(bones)
+
     root_b = chain_bones[0]
 
-    if is_bust_bone_spatial(root_b, bones) or any(
-        is_bust_bone_name(b.name) for b in chain_bones
-    ):
+    if any(is_bust_bone_name(b.name) for b in chain_bones):
         return "bust"
 
     base_semantic = classify_spring_part(root_b.name)
     if base_semantic in ("bust", "sleeve", "strap_accessory"):
         return base_semantic
+
+    if base_semantic == "other" and len(chain_bones) <= 3:
+        z_drop = root_b.head_local.z - chain_bones[-1].head_local.z
+        if z_drop < 0.14 and is_bust_bone_spatial(root_b, bones, fwd_dir=fwd_dir):
+            return "bust"
 
     names_low = " ".join(b.name.lower() for b in chain_bones)
     p_mid = sum((b.head_local for b in chain_bones), Vector((0.0, 0.0, 0.0))) / len(
@@ -449,14 +206,16 @@ def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
             break
         cur = cur.parent
 
-    if is_head_ancestor or base_semantic in ("hair", "bangs"):
+    if base_semantic in ("hair", "bangs") or (
+        base_semantic == "other" and is_head_ancestor
+    ):
         if (
             base_semantic == "bangs"
             or any(
                 k in names_low
-                for k in ("front", "mae", "前_", "_前", "前髪", "髪_前", "刘海", "bang")
+                for k in ("前_", "_前", "前髪", "前发", "前髮", "髪_前", "刘海", "劉海")
             )
-            or re.search(r"(?:^|[_\-\s\.\d])liuhai(?:$|[_\-\s\.\d])", names_low)
+            or _BANGS_TOKEN_RE.search(names_low)
         ):
             return "bangs"
         if head_b:
@@ -479,30 +238,21 @@ def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
         cur = cur.parent
 
     is_skirt_candidate = base_semantic == "skirt" or (
-        is_waist_ancestor
+        base_semantic == "other"
+        and is_waist_ancestor
         and hips_b
         and chain_bones[-1].head_local.z < hips_b.head_local.z + 0.15
         and root_b.head_local.z >= chain_bones[-1].head_local.z - 0.05
     )
 
     if is_skirt_candidate:
-        if any(
-            k in names_low
-            for k in (
-                "front",
-                "mae",
-                "前_",
-                "_前",
-                "前裙",
-                "前垂",
-                "qun_0_0",
-                "qun_0_1",
-            )
+        if _FRONT_TOKEN_RE.search(names_low) or any(
+            k in names_low for k in ("前_", "_前", "前裙", "前垂")
         ):
             return "front_skirt"
-        if any(
+        if _BACK_TOKEN_RE.search(names_low) or any(
             k in names_low
-            for k in ("back", "ushiro", "後", "后", "后裙", "披风", "cape", "マント")
+            for k in ("後", "后", "后裙", "後裙", "披风", "披風", "cape", "マント")
         ):
             return "skirt"
         if hips_b:
@@ -831,11 +581,7 @@ def extract_mmd_joint_hints(rb_obj, joint_obj, part="other"):
 
 
 def collect_linear_chains(roots, physics_bones):
-    """
-    分叉树遍历（深度优先全路径收集）：
-    遇到分叉骨（如 Bone_Piao061_M 下同时有左枝和右枝），每一条路径都完整保留为独立弹簧链！
-    绝不断尾，也绝不把右边扔掉导致只有左边会飘！
-    """
+    """分叉树全路径收集：遇分叉节点时每条分支都保留为独立弹簧链。"""
     chains = []
 
     def explore(bone, path):
@@ -843,7 +589,6 @@ def collect_linear_chains(roots, physics_bones):
         phys_children = [ch for ch in bone.children if ch.name in physics_bones]
 
         if not phys_children:
-            # 尝试接续 1 节无刚体的末端骨（如果有）
             tip_children = [
                 ch
                 for ch in bone.children
@@ -862,7 +607,6 @@ def collect_linear_chains(roots, physics_bones):
     for r in roots:
         explore(r, [])
 
-    # 规范化：去重完全相同的整链
     unique_chains = []
     seen = set()
     for ch in chains:
@@ -890,16 +634,25 @@ def collect_extra_weighted_bust_chains(bones, weighted_bones, already_in_chains)
         )
         if c in bones
     ]
+    fwd_dir = detect_model_forward_axis(bones)
     bust_cands = set()
     for b in bones:
         if b.name in already_in_chains:
             continue
         if weighted_bones.get(b.name, 0) <= 0:
             continue
-        if not (is_bust_bone_spatial(b, bones) or is_bust_bone_name(b.name)):
-            continue
         if any(is_ancestor(tip, b) or tip == b for tip in torso_and_limb_tips):
             continue
+
+        is_explicit_bust = is_bust_bone_name(b.name)
+        if not is_explicit_bust:
+            if is_bust_spatial_excluded_name(b.name):
+                continue
+            if classify_spring_part(b.name) != "other":
+                continue
+            if not is_bust_bone_spatial(b, bones, fwd_dir=fwd_dir):
+                continue
+
         bust_cands.add(b.name)
 
     if not bust_cands:

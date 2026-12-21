@@ -8,12 +8,14 @@ from mathutils import Vector
 
 from step1_bone_map import (
     build_vrm_humanoid_mappings,
+    is_aux_or_ctrl_bone_name,
     is_physics_or_spring_bone,
 )
 from utils.spring_utils import (
     SNAPSHOT_PROP,
     classify_chain_part_spatial,
     classify_spring_part,
+    detect_model_forward_axis,
     is_ancestor,
     is_bust_bone_spatial,
 )
@@ -450,22 +452,9 @@ def merge_excess_bones_to_limit(
 
         def leaf_priority(bname):
             w = weighted_bones.get(bname, 0)
-            low = bname.lower()
-            # 权重为 0 的空骨绝不占预算，最优先清除
             if w == 0:
                 tier = 0
-            elif any(
-                k in low
-                for k in (
-                    "twist",
-                    "aux",
-                    "cancel",
-                    "prop",
-                    "shoulderp",
-                    "shoulderc",
-                    "dummy",
-                )
-            ):
+            elif is_aux_or_ctrl_bone_name(bname):
                 tier = 1
             else:
                 tier = 2
@@ -507,7 +496,7 @@ def decimate_spring_chains_budgeted(
 ):
     """
     语义特征 + 蒙皮体量 + 空间解剖 三位一体的物理链预算分配管理：
-    绝对不搞简单二极管全删，也绝不因名字未命中关键词把可见物理链删烂。
+    支持分叉链共享节点去重，绝不重复扣减预算或让空间猜测覆盖明确部位语义。
     """
     bones = armature_obj.data.bones
     rename_map = rename_map or {}
@@ -523,6 +512,7 @@ def decimate_spring_chains_budgeted(
         except Exception:
             snap = {}
 
+    fwd_dir = detect_model_forward_axis(bones)
     chains_info = []
     all_spring_bones = set()
     single_weighted_bones = set()
@@ -543,19 +533,21 @@ def decimate_spring_chains_budgeted(
                 single_weighted_bones.add(ch[0])
             continue
 
-        # 结合空间与语义获得最可靠的解剖分类
         part = sp_spec.get("part") or classify_chain_part_spatial(
-            [bones[b] for b in ch], bones, Vector((0.0, -1.0, 0.0))
+            [bones[b] for b in ch], bones, fwd_dir
         )
-        is_bust = (part == "bust") or is_bust_bone_spatial(bones[ch[0]], bones)
+        # 仅当无明确部位语义且为短链时，才允许空间兜底判定为胸骨
+        is_bust = (part == "bust") or (
+            part == "other"
+            and len(ch) <= 3
+            and is_bust_bone_spatial(bones[ch[0]], bones, fwd_dir=fwd_dir)
+        )
         span = (bones[ch[-1]].head_local - bones[ch[0]].head_local).length
         chain_weight = sum(weighted_bones.get(bn, 0) for bn in ch)
 
-        # 智能动态目标节数：根据真实物理跨度和重要度设定
         if is_bust:
             target_len = len(ch)
         elif part == "front_skirt":
-            # 正面挡布/旗袍前襟：重点保护，尽量保住 5~6 节
             target_len = min(len(ch), 6)
         elif "skirt" in part:
             target_len = min(len(ch), 5) if span >= 0.30 else min(len(ch), 4)
@@ -577,7 +569,7 @@ def decimate_spring_chains_budgeted(
     if max_bones <= 0 or len(bones) <= max_bones:
         return 0, {}, all_spring_bones
 
-    # 1. 优先清除 0 权重空骨和无用辅助骨
+    # 1. 优先清除 0 权重空骨和无用辅助/控制骨
     merged_total, child_to_surv = merge_excess_bones_to_limit(
         armature_obj,
         protected_human_base | all_spring_bones,
@@ -598,37 +590,56 @@ def decimate_spring_chains_budgeted(
     head_of = {b.name: b.head_local.copy() for b in bones}
     direct_merge = {}
 
+    def _remove_bone_from_all_chains(rm_bone):
+        for other_info in chains_info:
+            if rm_bone in other_info["chain"]:
+                other_info["chain"].remove(rm_bone)
+
     def pop_best_interior(target_info, min_len=2):
         ch = target_info["chain"]
         if len(ch) <= min_len or len(ch) < 3:
             return False
-        best_i = 1
+        best_i = -1
         best_score = float("inf")
         for i in range(1, len(ch) - 1):
+            if ch[i] in protected_human_base or ch[i] in direct_merge:
+                continue
             d_prev = (head_of[ch[i]] - head_of[ch[i - 1]]).length
             d_next = (head_of[ch[i + 1]] - head_of[ch[i]]).length
             if d_prev + d_next < best_score:
                 best_score = d_prev + d_next
                 best_i = i
-        rm_bone = ch[best_i]
-        if rm_bone in protected_human_base:
+        if best_i < 0:
             return False
+        rm_bone = ch[best_i]
         direct_merge[rm_bone] = ch[best_i - 1]
-        ch.pop(best_i)
+        _remove_bone_from_all_chains(rm_bone)
         return True
 
     def drop_chain_to_parent(info):
         nonlocal excess
-        ch = info["chain"]
+        ch = list(info["chain"])
         if not ch or any(bn in protected_human_base for bn in ch):
             return False
+        # 若该骨已被其他分叉链共享且带有权重，不强行删掉共享节点
+        dropped_any = False
         for bn in reversed(ch):
+            if bn in direct_merge:
+                continue
+            shared_weighted = any(
+                (other is not info) and (bn in other["chain"]) and (other["weight"] > 0)
+                for other in chains_info
+            )
+            if shared_weighted:
+                continue
             direct_merge[bn] = orig_parent_of.get(bn)
+            _remove_bone_from_all_chains(bn)
             excess -= 1
-        ch.clear()
-        return True
+            dropped_any = True
+        info["chain"].clear()
+        return dropped_any
 
-    # 2. 清理完全无蒙皮权重（完全不可见）的非胸链
+    # 2. 清理完全无蒙皮权重的非胸链
     if excess > 0:
         unweighted_chains = [
             info
@@ -641,7 +652,7 @@ def decimate_spring_chains_budgeted(
                 break
             drop_chain_to_parent(info)
 
-    # 3. 按 target_len 平滑抽取长链中密度最大的中间节（绝不删根尾）
+    # 3. 按 target_len 平滑抽取长链中密度最大的中间节（保留根尾）
     while excess > 0:
         over_target = [
             info
@@ -667,7 +678,7 @@ def decimate_spring_chains_budgeted(
         if not popped:
             break
 
-    # 4. 若依然超出预算，将非裙链、非胸链压到至少 2 节（绝不整链删除带权重骨）
+    # 4. 若仍超出预算，将非裙链、非胸链压到至少 2 节
     while excess > 0:
         trimmable = [
             info
@@ -690,7 +701,7 @@ def decimate_spring_chains_budgeted(
         if not popped:
             break
 
-    # 5. 若仍超，将侧裙摆/大飘带压到至少 3 节（正面挡布 front_skirt 受到权重保护最后动）
+    # 5. 若仍超，将侧/后裙摆压到至少 3 节（front_skirt 受保护最后动）
     while excess > 0:
         skirt_trimmable = [
             info for info in chains_info if info["is_skirt"] and len(info["chain"]) >= 4
@@ -713,7 +724,7 @@ def decimate_spring_chains_budgeted(
         if not popped:
             break
 
-    # 6. 极限兜底：如果总骨数仍超，压缩所有裙链到最少 2 节
+    # 6. 极限兜底：将所有裙链压缩到最少 2 节
     while excess > 0:
         skirt_min_trim = [
             info for info in chains_info if info["is_skirt"] and len(info["chain"]) >= 3
@@ -832,7 +843,6 @@ def ground_model_to_z0(armature_obj, bound_meshes=None):
         armature_obj.matrix_world @ b.head_local for b in existing_foot_bones
     ]
 
-    # 优先 1：严格按脚骨/脚趾真实蒙皮权重（weight > 0.25）且在脚骨附近范围内取最低 Z，彻底无视拖地衣服/披风
     weighted_foot_zs = []
     near_foot_zs = []
 
@@ -862,7 +872,6 @@ def ground_model_to_z0(armature_obj, bound_meshes=None):
                 ]
                 if w_idxs:
                     f_pts = pts_w[np.array(w_idxs, dtype=np.int32)]
-                    # 再叠加脚骨周边安全框，防止误刷到裙摆/飘带的杂权重把模型顶飞
                     if foot_heads_w:
                         keep = np.zeros(len(f_pts), dtype=bool)
                         for fh in foot_heads_w:
@@ -898,7 +907,6 @@ def ground_model_to_z0(armature_obj, bound_meshes=None):
     elif near_foot_zs:
         min_z = min(near_foot_zs)
     elif foot_heads_w:
-        # 若脚骨附近无可用顶点，直接用脚骨自身最低 Z，绝不退回全网格衣摆 min(z)
         min_z = min(fh.z for fh in foot_heads_w)
     else:
         return 0.0
