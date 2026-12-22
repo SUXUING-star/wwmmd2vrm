@@ -7,7 +7,11 @@ import bpy
 import numpy as np
 from mathutils import Vector, kdtree
 
-from step0_mat_map import classify_surface_for_normals, extract_material_base_image
+from step0_mat_map import (
+    classify_material_role,
+    classify_surface_for_normals,
+    extract_material_base_image,
+)
 
 
 def snapshot_custom_normals(mesh):
@@ -592,8 +596,141 @@ def repair_skin_normals(obj):
     )
 
 
+def _overlay_layer_rank(mat):
+    """为重合面排序：底层(皮肤/脸/无+不透明)留在主网格，叠加层(+/++/腮红/纹饰/透明)排到外层分离。"""
+    if not mat:
+        return (1, 0, "")
+    name = mat.name
+    low = name.lower()
+    b_img = extract_material_base_image(mat)
+    role = classify_material_role(name, b_img.name if b_img else "")
+
+    plus_cnt = name.count("+")
+    is_fx = role == "fx_overlay" or any(
+        k in low for k in ("赤", "blush", "cheek", "腮红", "腮紅")
+    )
+    is_blend = str(getattr(mat, "blend_method", "") or "") == "BLEND"
+    is_base_skin = role in ("face", "skin", "mouth_inner") and plus_cnt == 0
+    is_trim_layer = any(k in low for k in ("纹饰", "紋飾", "上衣", "pattern"))
+
+    if is_base_skin:
+        tier = 0
+    elif plus_cnt == 0 and not is_fx and not is_blend and not is_trim_layer:
+        tier = 1
+    elif plus_cnt == 0:
+        tier = 2
+    else:
+        tier = 3 + plus_cnt
+
+    return (tier, int(is_fx), int(is_blend), low)
+
+
+def separate_duplicate_face_layers(obj, offset=0.00025, max_layers=6):
+    """
+    将共享完全相同顶点索引集合的重合面逐层分离为独立网格对象（<obj>_Overlay_L1/L2...）。
+    使用 Blender 原生 mesh.separate(type='SELECTED')，完整保留全部形态键、权重、UV 与自定义法线，
+    避免 glTF2 mesh.validate() 判定 Mesh is not valid 并静默丢弃叠加材质层。
+    """
+    mesh = obj.data
+    if not mesh.polygons:
+        return []
+
+    if mesh.users > 1:
+        obj.data = mesh.copy()
+        mesh = obj.data
+
+    created_objs = []
+    for layer in range(1, max_layers + 1):
+        mesh = obj.data
+        n_polys = len(mesh.polygons)
+        if n_polys == 0:
+            break
+
+        mat_ranks = [_overlay_layer_rank(m) for m in mesh.materials]
+        by_vkey = defaultdict(list)
+        for p_idx, poly in enumerate(mesh.polygons):
+            vkey = frozenset(poly.vertices)
+            if len(vkey) < 3:
+                continue
+            by_vkey[vkey].append(p_idx)
+
+        to_detach = []
+        detach_mat_names = set()
+        for p_list in by_vkey.values():
+            if len(p_list) < 2:
+                continue
+            p_list.sort(
+                key=lambda pi: (
+                    mat_ranks[mesh.polygons[pi].material_index]
+                    if 0 <= mesh.polygons[pi].material_index < len(mat_ranks)
+                    else (9, 0, 0, ""),
+                    mesh.polygons[pi].material_index,
+                    pi,
+                )
+            )
+            # 每轮剥离第 2 层（排序下标 1），保证底层永远留在主网格、叠加顺序逐层外推
+            pick_pi = p_list[1]
+            to_detach.append(pick_pi)
+            m_idx = mesh.polygons[pick_pi].material_index
+            if 0 <= m_idx < len(mesh.materials) and mesh.materials[m_idx]:
+                detach_mat_names.add(mesh.materials[m_idx].name)
+
+        if not to_detach:
+            break
+
+        prev_hide_vp = obj.hide_viewport
+        prev_hide_sel = obj.hide_select
+        obj.hide_viewport = False
+        obj.hide_select = False
+
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bpy.context.tool_settings.mesh_select_mode = (False, False, True)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        sel_mask = np.zeros(n_polys, dtype=bool)
+        sel_mask[np.array(to_detach, dtype=np.int32)] = True
+        mesh.polygons.foreach_set("select", sel_mask)
+        mesh.update()
+
+        before_objs = set(bpy.data.objects)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.separate(type="SELECTED")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        new_objs = [
+            o for o in bpy.data.objects if o not in before_objs and o.type == "MESH"
+        ]
+
+        obj.hide_viewport = prev_hide_vp
+        obj.hide_select = prev_hide_sel
+
+        for ov in new_objs:
+            ov.name = f"{obj.name}_Overlay_L{layer}"
+            if ov.data:
+                ov.data.name = f"{obj.data.name}_Overlay_L{layer}"
+            try:
+                push_vertices_along_normals(ov, strength=offset * layer)
+            except Exception as e:
+                print(f"   ⚠️ 重合分离层 [{ov.name}] 外推失败: {e}")
+            created_objs.append(ov)
+            print(
+                f"   🧩 [{obj.name}] 分离同顶点重合层 L{layer} -> [{ov.name}] "
+                f"({len(to_detach)}面, 外推={offset * layer:.5f}m): {sorted(detach_mat_names)}"
+            )
+
+        if not new_objs:
+            break
+
+    bpy.ops.object.select_all(action="DESELECT")
+    bpy.context.view_layer.objects.active = obj
+    return created_objs
+
+
 def separate_coplanar_material_overlays(obj, offset=0.00025):
-    """检测重合材质面（含 顏+/腮红 等小面数贴片），NumPy 向量化微推彻底消除 Z-fighting 与形态键卡死"""
+    """检测重合材质面：先对不共享顶点的叠加层做向量化微推，再将同顶点重复面逐层分离对象。"""
     t0 = time.perf_counter()
     mesh = obj.data
     if not mesh.polygons or len(mesh.materials) < 2:
@@ -650,64 +787,65 @@ def separate_coplanar_material_overlays(obj, offset=0.00025):
                 pushed_slots[s_b] = (root_s, layer_count[root_s])
                 break
 
-    if not pushed_slots:
-        return
+    if pushed_slots:
+        n_verts = len(mesh.vertices)
+        delta_arr = np.zeros((n_verts, 3), dtype=np.float32)
+        touched = set()
+        separated_names = []
 
-    n_verts = len(mesh.vertices)
-    delta_arr = np.zeros((n_verts, 3), dtype=np.float32)
-    touched = set()
-    separated_names = []
-
-    for s_b, (s_root, layer_idx) in pushed_slots.items():
-        exclusive_verts = set(slot_verts[s_b]) - set(slot_verts[s_root])
-        for other_b, (other_root, other_layer) in pushed_slots.items():
-            if other_root == s_root and other_layer < layer_idx:
-                exclusive_verts -= slot_verts[other_b]
-        if not exclusive_verts:
-            continue
-        dirs_b = slot_vert_dirs[s_b]
-        step_offset = offset * layer_idx
-        cnt = 0
-        for v_idx in exclusive_verts:
-            if v_idx in touched:
+        for s_b, (s_root, layer_idx) in pushed_slots.items():
+            exclusive_verts = set(slot_verts[s_b]) - set(slot_verts[s_root])
+            for other_b, (other_root, other_layer) in pushed_slots.items():
+                if other_root == s_root and other_layer < layer_idx:
+                    exclusive_verts -= slot_verts[other_b]
+            if not exclusive_verts:
                 continue
-            d = dirs_b.get(v_idx, Vector((0.0, 0.0, 0.0)))
-            if d.length_squared > 1e-12:
-                dn = d.normalized() * step_offset
-                delta_arr[v_idx] = (dn.x, dn.y, dn.z)
-                touched.add(v_idx)
-                cnt += 1
-        if cnt:
-            mat_a = (
-                mesh.materials[s_root].name if mesh.materials[s_root] else str(s_root)
-            )
-            mat_b = mesh.materials[s_b].name if mesh.materials[s_b] else str(s_b)
-            separated_names.append(f"{mat_b}(覆盖{mat_a} L{layer_idx}, {cnt}点)")
+            dirs_b = slot_vert_dirs[s_b]
+            step_offset = offset * layer_idx
+            cnt = 0
+            for v_idx in exclusive_verts:
+                if v_idx in touched:
+                    continue
+                d = dirs_b.get(v_idx, Vector((0.0, 0.0, 0.0)))
+                if d.length_squared > 1e-12:
+                    dn = d.normalized() * step_offset
+                    delta_arr[v_idx] = (dn.x, dn.y, dn.z)
+                    touched.add(v_idx)
+                    cnt += 1
+            if cnt:
+                mat_a = (
+                    mesh.materials[s_root].name
+                    if mesh.materials[s_root]
+                    else str(s_root)
+                )
+                mat_b = mesh.materials[s_b].name if mesh.materials[s_b] else str(s_b)
+                separated_names.append(f"{mat_b}(覆盖{mat_a} L{layer_idx}, {cnt}点)")
 
-    if not touched:
-        return
-
-    flat_delta = delta_arr.ravel()
-    buf = np.empty(n_verts * 3, dtype=np.float32)
-    mesh.vertices.foreach_get("co", buf)
-    buf += flat_delta
-    mesh.vertices.foreach_set("co", buf)
-
-    if mesh.shape_keys and len(mesh.shape_keys.key_blocks) > 0:
-        for kb in mesh.shape_keys.key_blocks:
-            kb.data.foreach_get("co", buf)
+        if touched:
+            flat_delta = delta_arr.ravel()
+            buf = np.empty(n_verts * 3, dtype=np.float32)
+            mesh.vertices.foreach_get("co", buf)
             buf += flat_delta
-            kb.data.foreach_set("co", buf)
+            mesh.vertices.foreach_set("co", buf)
 
-    mesh.update()
-    if hasattr(mesh, "use_auto_smooth"):
-        mesh.use_auto_smooth = True
-    mesh.normals_split_custom_set(exact_normals)
-    mesh.update()
-    print(
-        f"   🛡️ [{obj.name}] 已按层级分离重合材质层 ({time.perf_counter() - t0:.2f}s): "
-        f"{', '.join(separated_names)}"
-    )
+            if mesh.shape_keys and len(mesh.shape_keys.key_blocks) > 0:
+                for kb in mesh.shape_keys.key_blocks:
+                    kb.data.foreach_get("co", buf)
+                    buf += flat_delta
+                    kb.data.foreach_set("co", buf)
+
+            mesh.update()
+            if hasattr(mesh, "use_auto_smooth"):
+                mesh.use_auto_smooth = True
+            mesh.normals_split_custom_set(exact_normals)
+            mesh.update()
+            print(
+                f"   🛡️ [{obj.name}] 已按层级分离重合材质层 ({time.perf_counter() - t0:.2f}s): "
+                f"{', '.join(separated_names)}"
+            )
+
+    # 针对共享完全相同顶点索引的重复面，逐层拆分独立对象，避免 glTF2 validate 静默丢材质
+    separate_duplicate_face_layers(obj, offset=offset)
 
 
 def push_vertices_along_normals(obj, strength=0.0004):
@@ -839,7 +977,6 @@ def run():
         if obj.type != "MESH" or not obj.data or is_mmd_physics_object(obj):
             continue
 
-        # 清除 mmd_tools 生成的实心描边修改器（防止生成脏黑描边缝隙）
         for mod in list(obj.modifiers):
             if mod.type == "SOLIDIFY" and "mmd_edge" in mod.name.lower():
                 obj.modifiers.remove(mod)

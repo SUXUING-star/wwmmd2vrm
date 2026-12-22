@@ -128,6 +128,20 @@ def is_double_sided_material(
     return any(kw in low for kw in DOUBLE_SIDED_KEYWORDS)
 
 
+def _ensure_image_loaded_and_packed(img):
+    """在 pack 前强制触发像素解码，避免 Blender 5.x 首次 load 出现 no_data 与视口黑贴图。"""
+    if not img:
+        return
+    try:
+        if not img.has_data:
+            img.reload()
+        _ = img.size[0]
+        if not img.packed_file:
+            img.pack()
+    except Exception:
+        pass
+
+
 def load_baked_img(search_dirs, filename, colorspace="sRGB"):
     if not search_dirs or not filename:
         return None
@@ -155,10 +169,7 @@ def load_baked_img(search_dirs, filename, colorspace="sRGB"):
                     img.colorspace_settings.name = colorspace
                 except Exception:
                     pass
-                try:
-                    img.pack()
-                except Exception:
-                    pass
+                _ensure_image_loaded_and_packed(img)
                 return img
     return None
 
@@ -249,6 +260,15 @@ def inspect_img_alpha_stats(img):
         return "err"
 
 
+def sync_active_render_uvs():
+    """确保多 UV 层网格的 active 与 active_render 一致，防止导出错绑 TEXCOORD_0。"""
+    for obj in bpy.data.objects:
+        if obj.type == "MESH" and obj.data and obj.data.uv_layers:
+            uvs = obj.data.uv_layers
+            if uvs.active is not None:
+                uvs.active.active_render = True
+
+
 def collect_mesh_slot_stats():
     stats = {}
     for obj in bpy.data.objects:
@@ -327,6 +347,8 @@ def collect_mesh_slot_stats():
 
 def run(texture_dir=None):
     print(">>> [步骤 5] 根据 MMD 真实节点接线绑定 VRM MToon 1.0 材质...")
+    sync_active_render_uvs()
+
     temp_dir = get_baked_temp_dir(texture_dir)
     tex_dirs = normalize_texture_dirs(texture_dir)
     search_dirs = [temp_dir] + [d for d in tex_dirs if d != temp_dir]
@@ -366,10 +388,11 @@ def run(texture_dir=None):
         wiring = inspect_mmd_material_wiring(mat)
         orig_img = wiring["base_img"]
         sphere_type = wiring["sphere_type"]
-        if not orig_img and wiring["sphere_img"] is not None:
-            sph_role = classify_material_role(mat.name, wiring["sphere_img"].name)
+        sphere_img = wiring["sphere_img"]
+        if not orig_img and sphere_img is not None:
+            sph_role = classify_material_role(mat.name, sphere_img.name)
             if sphere_type == "3" or sph_role in ("eye", "fx_overlay"):
-                orig_img = wiring["sphere_img"]
+                orig_img = sphere_img
 
         orig_img_name = orig_img.name if orig_img else ""
         diffuse_rgb = wiring["diffuse"]
@@ -377,7 +400,7 @@ def run(texture_dir=None):
         mat_alpha = wiring["alpha"]
         is_double_sided = wiring["double_sided"]
         orig_blend = wiring["blend_method"] or wiring["surface_method"] or "None"
-        sph_img_name = wiring["sphere_img"].name if wiring["sphere_img"] else "None"
+        sph_img_name = sphere_img.name if sphere_img else "None"
 
         role = classify_material_role(mat.name, orig_img_name)
         shading_role = "face" if role in ("face", "skin") else role
@@ -395,6 +418,7 @@ def run(texture_dir=None):
         is_mmd_hidden = (mat_alpha <= 0.001) and not is_blush and role != "fx_overlay"
         is_black_add_shell = (
             sphere_type == "2"
+            and sphere_img is not None
             and max(diffuse_rgb) <= 0.05
             and max(ambient_rgb) <= 0.05
             and not (role in ("eye", "fx_overlay") and orig_img is not None)
@@ -423,11 +447,7 @@ def run(texture_dir=None):
             lit_img = None
 
         if lit_img is None and orig_img is not None:
-            if not orig_img.has_data or orig_img.size[0] <= 0 or orig_img.size[1] <= 0:
-                try:
-                    orig_img.reload()
-                except Exception:
-                    pass
+            _ensure_image_loaded_and_packed(orig_img)
             if orig_img.has_data and orig_img.size[0] > 0 and orig_img.size[1] > 0:
                 lit_img = orig_img
 
@@ -450,7 +470,6 @@ def run(texture_dir=None):
             gltf.enabled = False
         gltf.enabled = True
 
-        # 强制对饰品/飘带/下摆/头发开启双面渲染，杜绝背面向摄影机时透视消失
         final_double_sided = is_double_sided_material(mat.name, role, is_double_sided)
         gltf.double_sided = final_double_sided
         if hasattr(mat, "use_backface_culling"):
@@ -460,11 +479,11 @@ def run(texture_dir=None):
             gltf.pbr_metallic_roughness.base_color_factor = (0.0, 0.0, 0.0, 0.0)
             gltf.pbr_metallic_roughness.base_color_texture.index.source = None
         elif lit_img:
-            try:
-                lit_img.pack()
-            except Exception:
-                pass
-            if max(diffuse_rgb) > 0.05:
+            _ensure_image_loaded_and_packed(lit_img)
+            if (
+                role in ("face", "skin", "eye", "mouth_inner")
+                or max(diffuse_rgb) > 0.05
+            ):
                 gltf.pbr_metallic_roughness.base_color_factor = (
                     1.0,
                     1.0,
@@ -487,6 +506,7 @@ def run(texture_dir=None):
             gltf.pbr_metallic_roughness.base_color_texture.index.source = None
 
         if emissive_img and not hide_overlay:
+            _ensure_image_loaded_and_packed(emissive_img)
             gltf.emissive_texture.index.source = emissive_img
             gltf.emissive_factor = (1.0, 1.0, 1.0)
         else:
@@ -522,12 +542,11 @@ def run(texture_dir=None):
         else:
             gltf.alpha_mode = "OPAQUE"
 
-        # 严格对齐原版 ww 生产环境有效逻辑：
-        # 1. 所有布料/饰品/飘带/cutout_cloth 的 BLEND 层一律开启 transparent_with_z_write = True，并给 q = 3；
-        # 2. 只有 fx_overlay / blush / eye 及 95%+ 全空的高光壳（MI_Bangs1+ / MI_Hair1+）关闭 Z-Write
         mtoon = gltf.extensions.vrmc_materials_mtoon
+        # 必须存在真实球面贴图或显式 Add Shader 才视作加色高光，杜绝 sph=2(None) 冲淡所有材质阴影色
         is_shining_add = (
-            sphere_type == "2" or wiring["uses_additive_shader"]
+            (sphere_type == "2" and sphere_img is not None)
+            or wiring["uses_additive_shader"]
         ) and not hide_overlay
         is_ultra_transparent_plus = is_plus and (uv_mean_a < 0.05)
 
@@ -541,7 +560,6 @@ def run(texture_dir=None):
             )
             eye_comb = f"{mat.name} {orig_img_name}".lower()
             if mtoon.transparent_with_z_write:
-                # VRM 1.0 规范：transparentWithZWrite=True 时 renderQueueOffsetNumber 范围为 [0, +9]
                 if is_accessory or role in ("cutout_cloth", "lash_brow"):
                     mtoon.render_queue_offset_number = 3
                 elif is_shining_add or is_plus:
@@ -549,7 +567,6 @@ def run(texture_dir=None):
                 else:
                     mtoon.render_queue_offset_number = 1
             else:
-                # VRM 1.0 规范：transparentWithZWrite=False 时 renderQueueOffsetNumber 范围为 [-9, 0]（0 最靠前）
                 if role == "fx_overlay" or is_blush:
                     mtoon.render_queue_offset_number = 0
                 elif role == "eye" and any(k in eye_comb for k in ("目2", "eye2")):
@@ -632,7 +649,8 @@ def run(texture_dir=None):
         )
         print(
             f"   🎨 [MMD诊断] {mat.name}({role}) | img={orig_img_name or 'None'}, sph={sphere_type}({sph_img_name}), hide={hide_overlay}(a={mat_alpha:.2f}) | "
-            f"orig_b={orig_blend}, mmd_ds={is_double_sided}, acc={is_accessory}, sclera={is_sclera}, amb=({ambient_rgb[0]:.2f},{ambient_rgb[1]:.2f},{ambient_rgb[2]:.2f}) | "
+            f"diff=({diffuse_rgb[0]:.2f},{diffuse_rgb[1]:.2f},{diffuse_rgb[2]:.2f}), amb=({ambient_rgb[0]:.2f},{ambient_rgb[1]:.2f},{ambient_rgb[2]:.2f}) | "
+            f"orig_b={orig_blend}, mmd_ds={is_double_sided}, acc={is_accessory}, sclera={is_sclera}, add={is_shining_add} | "
             f"uv_RGB={info.get('uv_rgb')}, uv_A=[{info.get('uv_min_a', 1):.2f}..{info.get('uv_mean_a', 1):.2f}], semi={uv_semi:.2f} | "
             f"faces={st['faces']}, flips={st['flips']}, uvs={st['uvs']} -> {gltf.alpha_mode}(z={mtoon.transparent_with_z_write}, q={mtoon.render_queue_offset_number})"
         )
