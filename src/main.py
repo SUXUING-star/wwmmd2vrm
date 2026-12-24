@@ -108,7 +108,14 @@ def run(config):
     jp = config["jp_name"]
     en = config["en_name"]
     tex = config.get("texture_dir") or None
-    max_tex_size = int(config.get("max_tex_size", 1024))
+
+    no_compress = bool(config.get("no_compress", False))
+    raw_max_tex = config.get("max_tex_size", 1024)
+    max_tex_size = 0 if (no_compress or raw_max_tex is None) else int(raw_max_tex)
+    compress_textures = (
+        False if no_compress else bool(config.get("compress_textures", True))
+    )
+
     max_bones = int(config.get("max_bones", 280))
     ground_to_zero = bool(config.get("ground_to_zero", True))
     fix_high_heel_rig = bool(config.get("fix_high_heel_rig", False))
@@ -119,7 +126,8 @@ def run(config):
     print(f"   [路径] VRM 导出目录: {config['models_dir']}")
     print(
         f"   [路径] 贴图来源: {tex if tex else '自动扫描(Blender贴图 + 模型同级及全部子目录)'} "
-        f"(max_tex_size={max_tex_size}, max_bones={max_bones}, ground_to_zero={ground_to_zero}, fix_high_heel_rig={fix_high_heel_rig})"
+        f"(max_tex_size={max_tex_size}, compress_textures={compress_textures}, "
+        f"max_bones={max_bones}, ground_to_zero={ground_to_zero}, fix_high_heel_rig={fix_high_heel_rig})"
     )
 
     step0_clean.run()
@@ -132,7 +140,9 @@ def run(config):
     )
     step2_shapekey.run()
     step3_bind_vrm.run(bind_expressions=bind_expressions)
-    step4_bake_texture.run(tex, max_tex_size=max_tex_size)
+    step4_bake_texture.run(
+        tex, max_tex_size=max_tex_size, compress_textures=compress_textures
+    )
     step5_mtoon_materials.run(tex)
     step_vrma.run(config)
     step6_metadata.run(config)

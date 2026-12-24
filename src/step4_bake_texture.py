@@ -585,7 +585,7 @@ def resize_if_needed(pil_img, max_size):
     return pil_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
 
-def run(texture_dir=None, max_tex_size=1024):
+def run(texture_dir=None, max_tex_size=1024, compress_textures=True):
     t0 = time.perf_counter()
     scan_entries = discover_texture_scan_entries(texture_dir)
     tex_dirs = [d for d, _ in scan_entries]
@@ -593,8 +593,10 @@ def run(texture_dir=None, max_tex_size=1024):
     temp_dir = get_baked_temp_dir(texture_dir)
     os.makedirs(temp_dir, exist_ok=True)
 
+    size_desc = f"上限 {max_tex_size}px" if max_tex_size > 0 else "原图尺寸(不缩放)"
+    comp_desc = "JPG/PNG" if compress_textures else "无损PNG(不压缩)"
     print(
-        f">>> [步骤 4] 自动扫描贴图并按 MMD 节点接线烘焙（扫描 {len(tex_dirs)} 个目录, 索引 {len(tex_index[0])} 张磁盘贴图 | 上限 {max_tex_size}px）..."
+        f">>> [步骤 4] 自动扫描贴图并按 MMD 节点接线烘焙（扫描 {len(tex_dirs)} 个目录, 索引 {len(tex_index[0])} 张磁盘贴图 | {size_desc}, {comp_desc}）..."
     )
     for d, rec in scan_entries:
         print(f"   📁 [贴图扫描目录] {d} ({'递归' if rec else '仅当前层'})")
@@ -782,7 +784,10 @@ def run(texture_dir=None, max_tex_size=1024):
         )
 
         a_tag = alpha_img.name if alpha_img else "none"
-        job_key = f"{base_img.name}::{a_tag}::{emi_source_label}::{alpha_mode}::{int(is_additive)}"
+        job_key = (
+            f"{base_img.name}::{a_tag}::{emi_source_label}::{alpha_mode}"
+            f"::{int(is_additive)}::{max_tex_size}::{int(compress_textures)}"
+        )
 
         if job_key not in manifest:
             try:
@@ -812,8 +817,12 @@ def run(texture_dir=None, max_tex_size=1024):
                     lit_path = os.path.join(temp_dir, lit_fname)
                     Image.fromarray(
                         np.clip(arr_proc, 0, 255).astype(np.uint8), mode="RGBA"
-                    ).save(lit_path, format="PNG", compress_level=4)
-                else:
+                    ).save(
+                        lit_path,
+                        format="PNG",
+                        compress_level=4 if compress_textures else 0,
+                    )
+                elif compress_textures:
                     lit_fname = f"{key_prefix}_lit.jpg"
                     lit_path = os.path.join(temp_dir, lit_fname)
                     Image.fromarray(
@@ -825,6 +834,17 @@ def run(texture_dir=None, max_tex_size=1024):
                         quality=92,
                         subsampling=0,
                     )
+                else:
+                    lit_fname = f"{key_prefix}_lit.png"
+                    lit_path = os.path.join(temp_dir, lit_fname)
+                    Image.fromarray(
+                        np.clip(arr_proc[:, :, :3], 0, 255).astype(np.uint8),
+                        mode="RGB",
+                    ).save(
+                        lit_path,
+                        format="PNG",
+                        compress_level=0,
+                    )
 
                 emi_fname = None
                 emi_note = ""
@@ -834,13 +854,21 @@ def run(texture_dir=None, max_tex_size=1024):
                         pil_e_rgba, max_tex_size
                     )
                     if pil_e_rgb is not None:
-                        emi_fname = f"{key_prefix}_emi.jpg"
-                        pil_e_rgb.save(
-                            os.path.join(temp_dir, emi_fname),
-                            format="JPEG",
-                            quality=88,
-                            subsampling=0,
-                        )
+                        if compress_textures:
+                            emi_fname = f"{key_prefix}_emi.jpg"
+                            pil_e_rgb.save(
+                                os.path.join(temp_dir, emi_fname),
+                                format="JPEG",
+                                quality=88,
+                                subsampling=0,
+                            )
+                        else:
+                            emi_fname = f"{key_prefix}_emi.png"
+                            pil_e_rgb.save(
+                                os.path.join(temp_dir, emi_fname),
+                                format="PNG",
+                                compress_level=0,
+                            )
                         emi_note = (
                             f", emi={emi_fname} ({emi_source_label}, {emi_status})"
                         )
